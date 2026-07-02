@@ -1,15 +1,15 @@
 ---
-name: new-config-property
-description: Adds a new configuration property to the application, with persistence and UI support.
+name: new-visualizer
+description: Adds a new full-screen visualizer to the application, with optional configuration options.
 ---
 
 ## What this skill does
 
-- Adds a new configuration property to the application
-- Wires up the new property so that it is persisted automatically
-- Exposes the new property to the application properties dialog so the user can view/change it
+- Adds a new full-screen visualizer to the application.
+- Publishes the new visualizer to the application so that it can be presented as an option to the user.
+- Optionally publishes configuration properties for the new visualizer so that the user can customize its behavior or appearance.
 
-## Properties overview
+## Visualizer overview
 
 The `ca.corbett.musicplayer.ui.VisualizationManager` class contains a static abstract `Visualizer` class that serves
 as the starting point for all visualizers. We need to extend this class and provide the functionality that is specific
@@ -44,6 +44,14 @@ and the parent application will know what to do with it.
 - Optionally offer a `List<AbstractProperty>` representing configuration options. It's okay if there are none to offer.
 - Make sure that the `getCustomVisualizers()` method in `ExtraVisualizers` returns an instance of the new Visualizer. This is how the parent application is made aware of the visualizer, so it can be presented as an option to the user.
 - If configuration options are added, ensure the `createConfigProperties()` method in `ExtraVisualizers` publishes them to the application.
+- Visualizers in this application typically don't get unit tests. You can omit unit tests safely.
 - Compile the project to ensure it builds successfully. Optionally run unit tests to make sure nothing is broken.
 - Report success to the user.
+
+## Rendering graphics
+
+You have access to a `Graphics2D` instance each time your `renderFrame()` method is invoked. Don't dispose this graphics
+instance, as it is used in the animation loop!
+
+You can make use of any of the standard drawing primitives offered by Java's Graphics2D API. 
 
