@@ -11,7 +11,7 @@ description: Adds a new configuration property to the application, with persiste
 
 ## Properties overview
 
-The `ca.corbett.snotes.AppConfig` class is the central (singleton) manager of application configuration.
+The `ca.corbett.musicplayer.AppConfig` class is the central (singleton) manager of application configuration.
 This class makes use of the `*Property` classes from the `ca.corbett.extras.properties` package in the
 `swing-extras` library. A property wrapper class exists for most common types of properties:
 
