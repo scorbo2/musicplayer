@@ -8,6 +8,7 @@ import ca.corbett.musicplayer.extensions.MusicPlayerExtensionManager;
 import javax.swing.JFrame;
 import java.awt.AlphaComposite;
 import java.awt.Color;
+import java.awt.Composite;
 import java.awt.Graphics2D;
 import java.awt.Toolkit;
 import java.awt.image.BufferStrategy;
@@ -339,13 +340,14 @@ public class VisualizationThread implements Runnable {
 
             // Draw a "paused" symbol in the center if the media player is paused:
             if (AudioPanel.getInstance().getPanelState() == AudioPanel.PanelState.PAUSED) {
+                Composite oldComposite = g.getComposite();
                 g.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, 0.75f));
                 g.setColor(Color.LIGHT_GRAY);
                 int centerX = (int) (width / 2d);
                 int centerY = (int) (height / 2d);
                 g.fillRect(centerX - 75, centerY - 80, 50, 160);
                 g.fillRect(centerX + 25, centerY - 80, 50, 160);
-                g.setComposite(AlphaComposite.Clear);
+                g.setComposite(oldComposite);
             }
 
             // Render the text overlay if needed:
@@ -382,10 +384,7 @@ public class VisualizationThread implements Runnable {
                     }
 
                     // Display transparently if needed:
-                    float opacity = overlay.getOpacity();
-                    if (opacity < 1.0f) {
-                        g.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, opacity));
-                    }
+                    g.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, overlay.getOpacity()));
 
                     g.drawImage(textOverlay, overlayX, overlayY, null);
                 }
