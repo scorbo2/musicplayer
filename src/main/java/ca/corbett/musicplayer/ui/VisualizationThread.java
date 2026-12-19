@@ -8,6 +8,7 @@ import ca.corbett.musicplayer.extensions.MusicPlayerExtensionManager;
 import javax.swing.JFrame;
 import java.awt.AlphaComposite;
 import java.awt.Color;
+import java.awt.Composite;
 import java.awt.Graphics2D;
 import java.awt.Toolkit;
 import java.awt.image.BufferStrategy;
@@ -328,8 +329,26 @@ public class VisualizationThread implements Runnable {
                 strategy = visFrame.getBufferStrategy(); // try again, no idea why sometimes 1st time fails
             }
 
-            // Animate something
-            Graphics2D g = isFullScreen ? (Graphics2D) strategy.getDrawGraphics() : image.createGraphics();
+            // Animate something.
+            // Issue #117: if the visualization window has been disposed while we were between
+            // frames (e.g. the user stopped the visualization), the frame's peer goes away and
+            // the buffer strategy calls will throw IllegalStateException ("Component must have
+            // a valid peer"). We guard both strategy calls (here and at show() below) and exit
+            // the loop gracefully instead of letting the exception blow up as an uncaught error:
+            Graphics2D g;
+            if (isFullScreen) {
+                try {
+                    g = (Graphics2D) strategy.getDrawGraphics();
+                }
+                catch (IllegalStateException e) {
+                    logger.log(Level.FINE, "Visualization window went away; stopping animation loop.", e);
+                    stop();
+                    break;
+                }
+            }
+            else {
+                g = image.createGraphics();
+            }
             if (isRenderingPaused) {
                 g.setColor(Color.BLACK);
                 g.fillRect(0, 0, width, height); // please stand by
@@ -339,13 +358,14 @@ public class VisualizationThread implements Runnable {
 
             // Draw a "paused" symbol in the center if the media player is paused:
             if (AudioPanel.getInstance().getPanelState() == AudioPanel.PanelState.PAUSED) {
+                Composite oldComposite = g.getComposite();
                 g.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, 0.75f));
                 g.setColor(Color.LIGHT_GRAY);
                 int centerX = (int) (width / 2d);
                 int centerY = (int) (height / 2d);
                 g.fillRect(centerX - 75, centerY - 80, 50, 160);
                 g.fillRect(centerX + 25, centerY - 80, 50, 160);
-                g.setComposite(AlphaComposite.Clear);
+                g.setComposite(oldComposite);
             }
 
             // Render the text overlay if needed:
@@ -382,10 +402,7 @@ public class VisualizationThread implements Runnable {
                     }
 
                     // Display transparently if needed:
-                    float opacity = overlay.getOpacity();
-                    if (opacity < 1.0f) {
-                        g.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, opacity));
-                    }
+                    g.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, overlay.getOpacity()));
 
                     g.drawImage(textOverlay, overlayX, overlayY, null);
                 }
@@ -397,8 +414,18 @@ public class VisualizationThread implements Runnable {
             g.dispose();
 
             if (isFullScreen) {
-                strategy.show();
-            } else {
+                // Issue #117 (cont.): the window can also be disposed between getDrawGraphics()
+                // and show(), so this call needs the same graceful handling:
+                try {
+                    strategy.show();
+                }
+                catch (IllegalStateException e) {
+                    logger.log(Level.FINE, "Visualization window went away mid-frame; stopping animation loop.", e);
+                    stop();
+                    break;
+                }
+            }
+            else {
                 imagePanel.setImage(image);
             }
 

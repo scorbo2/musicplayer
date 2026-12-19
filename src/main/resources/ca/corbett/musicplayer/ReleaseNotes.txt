@@ -2,6 +2,10 @@ MusicPlayer Release Notes
 https://github.com/scorbo2/musicplayer
 Author: Steve Corbett
 
+Version 4.2 [TODO - release date] - Maintenance release
+  #119 - Fix minor rendering issues in visualizer overlay
+  #117 - Fix intermittent error when stopping visualization
+
 Version 4.1 [2026-06-24] - Maintenance release
   #112 - Upgrade to swing-extras 3.0 / Java 25
   #110 - Sort out AppConfig startup process
