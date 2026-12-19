@@ -329,8 +329,26 @@ public class VisualizationThread implements Runnable {
                 strategy = visFrame.getBufferStrategy(); // try again, no idea why sometimes 1st time fails
             }
 
-            // Animate something
-            Graphics2D g = isFullScreen ? (Graphics2D) strategy.getDrawGraphics() : image.createGraphics();
+            // Animate something.
+            // Issue #117: if the visualization window has been disposed while we were between
+            // frames (e.g. the user stopped the visualization), the frame's peer goes away and
+            // the buffer strategy calls will throw IllegalStateException ("Component must have
+            // a valid peer"). We guard both strategy calls (here and at show() below) and exit
+            // the loop gracefully instead of letting the exception blow up as an uncaught error:
+            Graphics2D g;
+            if (isFullScreen) {
+                try {
+                    g = (Graphics2D) strategy.getDrawGraphics();
+                }
+                catch (IllegalStateException e) {
+                    logger.log(Level.FINE, "Visualization window went away; stopping animation loop.", e);
+                    stop();
+                    break;
+                }
+            }
+            else {
+                g = image.createGraphics();
+            }
             if (isRenderingPaused) {
                 g.setColor(Color.BLACK);
                 g.fillRect(0, 0, width, height); // please stand by
@@ -396,8 +414,18 @@ public class VisualizationThread implements Runnable {
             g.dispose();
 
             if (isFullScreen) {
-                strategy.show();
-            } else {
+                // Issue #117 (cont.): the window can also be disposed between getDrawGraphics()
+                // and show(), so this call needs the same graceful handling:
+                try {
+                    strategy.show();
+                }
+                catch (IllegalStateException e) {
+                    logger.log(Level.FINE, "Visualization window went away mid-frame; stopping animation loop.", e);
+                    stop();
+                    break;
+                }
+            }
+            else {
                 imagePanel.setImage(image);
             }
 
