@@ -113,17 +113,6 @@ public class AudioData {
     }
 
     /**
-     * Force a regeneration of our waveform image. Useful if app preferences
-     * have changed and the waveform config (colors, background, etc) have changed.
-     *
-     * @return A BufferedImage representing audio data for our clip.
-     */
-    public BufferedImage regenerateWaveformImage() {
-        waveformImage = generateWaveformImageSnapshot();
-        return waveformImage;
-    }
-
-    /**
      * Generates a fresh waveform image from whichever backing data is currently available.
      * This is synchronized so callers can safely invoke it from a background thread.
      */
