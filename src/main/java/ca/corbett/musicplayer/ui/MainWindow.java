@@ -363,6 +363,7 @@ public class MainWindow extends JFrame implements UIReloadable, AudioPanelListen
         MainWindow.getInstance().keyStrokeManager.dispose();
         new StopAction().actionPerformed(null);
         AudioLoadCoordinator.getInstance().shutdown();
+        WaveformRenderer.getInstance().shutdown();
         try {
             // If we're already on the UI thread, we can just stop fullscreen mode directly:
             if (SwingUtilities.isEventDispatchThread()) {

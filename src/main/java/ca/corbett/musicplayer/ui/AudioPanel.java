@@ -64,8 +64,6 @@ public class AudioPanel extends JPanel implements UIReloadable {
 
     private final ImagePanel imagePanel;
     private BufferedImage waveformImage;
-    private volatile boolean waveformRefreshInProgress;
-    private volatile boolean waveformRefreshPending;
 
     private final List<AudioPanelListener> panelListeners;
     private PanelState panelState;
@@ -112,8 +110,6 @@ public class AudioPanel extends JPanel implements UIReloadable {
         trackInfo = new VisualizationTrackInfo();
         trackInfo.reset();
         panelListeners = new ArrayList<>();
-        waveformRefreshInProgress = false;
-        waveformRefreshPending = false;
 
         // Lay out the UI:
         initComponents();
@@ -186,41 +182,59 @@ public class AudioPanel extends JPanel implements UIReloadable {
         play();
     }
 
+    /**
+     * Asks the background renderer to rasterize the waveform for the given request.
+     * <p>
+     * Requests are coalesced by {@link WaveformRenderer}, so it is both safe and cheap to call
+     * this repeatedly: at most one render is in flight and at most one is queued, and any
+     * queued request is replaced by the most recent one. We no longer track "in progress" and
+     * "pending" flags of our own, because the renderer's single-slot queue is exactly the same
+     * mechanism with far fewer ways to get it wrong.
+     * </p>
+     *
+     * @param requestId The request that this refresh is being made on behalf of.
+     */
     public void refreshWaveformForRequest(long requestId) {
-        if (audioData == null || currentRequestId != requestId || !AudioLoadCoordinator.getInstance().isCurrentRequest(requestId)) {
+        if (!isRenderableRequest(requestId)) {
             return;
         }
 
-        if (waveformRefreshInProgress) {
-            waveformRefreshPending = true;
+        AudioData dataToRender = audioData;
+        WaveformRenderer.getInstance().requestRender(new WaveformRenderer.RenderRequest(
+                dataToRender,
+                () -> isRenderableRequest(requestId),
+                image -> applyRenderedWaveform(requestId, dataToRender, image)));
+    }
+
+    /**
+     * Returns true if the given request still describes the track we are showing, and is
+     * therefore worth rendering (or worth applying a previously rendered image for).
+     */
+    private boolean isRenderableRequest(long requestId) {
+        return audioData != null
+            && currentRequestId == requestId
+            && AudioLoadCoordinator.getInstance().isCurrentRequest(requestId);
+    }
+
+    /**
+     * Applies a freshly rendered waveform image. Invoked on the EDT by {@link WaveformRenderer}.
+     *
+     * @param requestId The request the render was made for.
+     * @param renderedFor The data that was actually rendered, used to spot a track change.
+     * @param image The rendered image, or null if there was nothing to render.
+     */
+    private void applyRenderedWaveform(long requestId, AudioData renderedFor, BufferedImage image) {
+        // A null image just means no peak buckets had been collected yet, which is entirely
+        // normal early in a track's life. Nothing to draw, so nothing to do.
+        if (image == null) {
             return;
         }
 
-        waveformRefreshInProgress = true;
-        waveformRefreshPending = false;
-        AudioData requestedData = audioData;
-        Thread worker = new Thread(() -> {
-            BufferedImage rendered = requestedData.generateWaveformImageSnapshot();
-            SwingUtilities.invokeLater(() -> {
-                try {
-                    if (audioData == requestedData
-                        && currentRequestId == requestId
-                        && AudioLoadCoordinator.getInstance().isCurrentRequest(requestId)) {
-                        waveformImage = rendered;
-                        redrawWaveform();
-                    }
-                }
-                finally {
-                    waveformRefreshInProgress = false;
-                    if (waveformRefreshPending) {
-                        waveformRefreshPending = false;
-                        refreshWaveformForRequest(requestId);
-                    }
-                }
-            });
-        }, "musicplayer-waveform-refresh");
-        worker.setDaemon(true);
-        worker.start();
+        // Only apply it if nothing has superseded this render since we submitted it:
+        if (audioData == renderedFor && isRenderableRequest(requestId)) {
+            waveformImage = image;
+            redrawWaveform();
+        }
     }
 
     private void setAudioDataInternal(AudioData data) {
@@ -231,10 +245,12 @@ public class AudioPanel extends JPanel implements UIReloadable {
             trackInfo.reset();
         }
 
+        // Any render still queued belongs to the track we just threw away, so drop it rather
+        // than let the worker render an image we are never going to display.
+        WaveformRenderer.getInstance().cancelPending();
+
         // If the new data is null, switch on the idle animation:
         if (data == null) {
-            waveformRefreshInProgress = false;
-            waveformRefreshPending = false;
             AudioPanelIdleAnimation.getInstance().go();
             return;
         }
