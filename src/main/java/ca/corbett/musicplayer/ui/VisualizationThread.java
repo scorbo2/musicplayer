@@ -90,6 +90,7 @@ public class VisualizationThread implements Runnable {
     private int height;
     private boolean textOverlayEnabled;
     private boolean isFullScreen;
+    private boolean hasWarnedOnFrameException;
     private ImagePanel imagePanel;
     private JFrame visFrame;
     private volatile boolean isRenderingPaused;
@@ -256,6 +257,7 @@ public class VisualizationThread implements Runnable {
     @Override
     public void run() {
         running = true;
+        hasWarnedOnFrameException = false;
 
         // Get a handle on the buffer strategy (created by VisualizationWindow):
         BufferStrategy strategy = visFrame.getBufferStrategy();
@@ -425,7 +427,13 @@ public class VisualizationThread implements Runnable {
                 }
             }
             catch (RuntimeException e) {
-                logger.log(Level.SEVERE, "Unexpected error while rendering a visualization frame; skipping to the next frame.", e);
+                if (!hasWarnedOnFrameException) {
+                    hasWarnedOnFrameException = true;
+                    logger.log(Level.SEVERE,
+                               "Unexpected error while rendering a visualization frame;"
+                                   + " skipping to the next frame (this is only shown ONCE per visualization).",
+                               e);
+                }
             }
             finally {
                 g.dispose();
@@ -487,13 +495,15 @@ public class VisualizationThread implements Runnable {
                         // stopped visualizer and pointing at a half-initialized one. Restore
                         // the previous visualizer and re-initialize it so the render loop
                         // keeps something usable:
-                        logger.log(Level.SEVERE, "Unexpected error while rotating visualizers; reverting to the previous visualizer.", e);
+                        logger.log(Level.SEVERE, "Unexpected error while rotating visualizers; "
+                            + "reverting to the previous visualizer.", e);
                         try {
                             effectiveVisualizer = previousVisualizer;
                             previousVisualizer.initialize(width, height);
                         }
                         catch (RuntimeException restoreFailed) {
-                            logger.log(Level.SEVERE, "Could not restore the previous visualizer either; rotation disabled until next restart.", restoreFailed);
+                            logger.log(Level.SEVERE, "Could not restore the previous visualizer either; "
+                                + "rotation disabled until next restart.", restoreFailed);
                         }
                     }
                 }

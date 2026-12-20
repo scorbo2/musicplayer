@@ -54,7 +54,7 @@ public class AudioPanel extends JPanel implements UIReloadable {
         IDLE, PLAYING, PAUSED
     }
 
-    private AudioData audioData;
+    private volatile AudioData audioData;
     private PlaybackThread playbackThread;
     private float playbackPosition; // 0f==start, 1f==end
 

@@ -221,7 +221,8 @@ class WaveformRendererTest {
         CountDownLatch delivered = new CountDownLatch(1);
 
         // WHEN we submit it:
-        renderer.requestRender(new WaveformRenderer.RenderRequest(audioData, () -> false, image -> delivered.countDown()));
+        renderer.requestRender(new WaveformRenderer.RenderRequest(audioData, () -> false,
+                                                                  image -> delivered.countDown()));
 
         // THEN we give the worker a chance to (incorrectly) process it:
         settleWorker();
