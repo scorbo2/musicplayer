@@ -2,12 +2,12 @@ package ca.corbett.musicplayer.ui;
 
 import ca.corbett.extras.image.ImagePanel;
 import ca.corbett.musicplayer.AppConfig;
-import ca.corbett.musicplayer.audio.AudioMetadata;
 import ca.corbett.musicplayer.extensions.MusicPlayerExtensionManager;
 
 import javax.swing.JFrame;
 import java.awt.AlphaComposite;
 import java.awt.Color;
+import java.awt.Composite;
 import java.awt.Graphics2D;
 import java.awt.Toolkit;
 import java.awt.image.BufferStrategy;
@@ -78,15 +78,19 @@ public class VisualizationThread implements Runnable {
 
     private volatile boolean running;
     private final AnimationSpeed animationSpeed;
-    private VisualizationTrackInfo trackInfo;
+
+    // The currently displayed track info snapshot. Written on the EDT (via setTrackInfo) and
+    // read from this thread's render loop, so the reference must be volatile (Issue #107).
+    // The snapshot itself is immutable, so readers always see a consistent view:
+    private volatile VisualizationTrackInfo trackInfo;
     private VisualizationManager.Visualizer effectiveVisualizer;
     private List<VisualizationManager.Visualizer> visualizerRotation;
-    private final AudioMetadata.ChangeListener onMetadataChange = this::metadataChanged;
     private File currentSongFile;
     private int width;
     private int height;
     private boolean textOverlayEnabled;
     private boolean isFullScreen;
+    private boolean hasWarnedOnFrameException;
     private ImagePanel imagePanel;
     private JFrame visFrame;
     private volatile boolean isRenderingPaused;
@@ -131,9 +135,10 @@ public class VisualizationThread implements Runnable {
 
     /**
      * Updates the current track info. Pass null to indicate nothing is currently playing.
-     * Whenever the current track changes, we check to see if we need to swap out the
-     * current visualizer for a different one. This can happen if "allow visualizer
-     * override" is enabled in application settings.
+     * The given instance is treated as an immutable snapshot and is published to the render
+     * loop via a volatile write (Issue #107). Whenever the current track changes, we check to
+     * see if we need to swap out the current visualizer for a different one. This can happen
+     * if "allow visualizer override" is enabled in application settings.
      *
      * @param info     TrackInfo for the currently playing track, or null for nothing playing.
      */
@@ -251,8 +256,8 @@ public class VisualizationThread implements Runnable {
      */
     @Override
     public void run() {
-        AudioMetadata.addChangeListener(onMetadataChange);
         running = true;
+        hasWarnedOnFrameException = false;
 
         // Get a handle on the buffer strategy (created by VisualizationWindow):
         BufferStrategy strategy = visFrame.getBufferStrategy();
@@ -328,77 +333,125 @@ public class VisualizationThread implements Runnable {
                 strategy = visFrame.getBufferStrategy(); // try again, no idea why sometimes 1st time fails
             }
 
-            // Animate something
-            Graphics2D g = isFullScreen ? (Graphics2D) strategy.getDrawGraphics() : image.createGraphics();
-            if (isRenderingPaused) {
-                g.setColor(Color.BLACK);
-                g.fillRect(0, 0, width, height); // please stand by
-            } else {
-                effectiveVisualizer.renderFrame(g, trackInfo);
-            }
-
-            // Draw a "paused" symbol in the center if the media player is paused:
-            if (AudioPanel.getInstance().getPanelState() == AudioPanel.PanelState.PAUSED) {
-                g.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, 0.75f));
-                g.setColor(Color.LIGHT_GRAY);
-                int centerX = (int) (width / 2d);
-                int centerY = (int) (height / 2d);
-                g.fillRect(centerX - 75, centerY - 80, 50, 160);
-                g.fillRect(centerX + 25, centerY - 80, 50, 160);
-                g.setComposite(AlphaComposite.Clear);
-            }
-
-            // Render the text overlay if needed:
-            if (textOverlayEnabled) {
-                overlayRenderCountdown -= animationSpeed.delayMs;
-                if (overlayRenderCountdown <= 0) {
-                    overlayRenderCountdown = 1000; // 1s
-                    overlay.setTrackInfo(trackInfo);
-                    textOverlay = overlay.render();
+            // Animate something.
+            // Issue #117: if the visualization window has been disposed while we were between
+            // frames (e.g. the user stopped the visualization), the frame's peer goes away and
+            // the buffer strategy calls will throw IllegalStateException ("Component must have
+            // a valid peer"). We guard both strategy calls (here and at show() below) and exit
+            // the loop gracefully instead of letting the exception blow up as an uncaught error:
+            Graphics2D g;
+            if (isFullScreen) {
+                try {
+                    g = (Graphics2D) strategy.getDrawGraphics();
                 }
-
-                if (textOverlay != null) {
-                    int overlayBottom = height;
-                    if (effectiveVisualizer.reserveBottomGutter()) {
-                        overlayBottom = textBoxY;
-                    }
-                    overlayX += overlayDeltaX;
-                    if (overlayX > (width - textOverlay.getWidth())) {
-                        overlayX = width - textOverlay.getWidth();
-                        overlayDeltaX = -overlayDeltaX;
-                    }
-                    if (overlayX < 0) {
-                        overlayX = 0;
-                        overlayDeltaX = -overlayDeltaX;
-                    }
-                    overlayY += overlayDeltaY;
-                    if (overlayY > (overlayBottom - textOverlay.getHeight())) {
-                        overlayY = overlayBottom - textOverlay.getHeight();
-                        overlayDeltaY = -overlayDeltaY;
-                    }
-                    if (overlayY < 0) {
-                        overlayY = 0;
-                        overlayDeltaY = -overlayDeltaY;
-                    }
-
-                    // Display transparently if needed:
-                    float opacity = overlay.getOpacity();
-                    if (opacity < 1.0f) {
-                        g.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, opacity));
-                    }
-
-                    g.drawImage(textOverlay, overlayX, overlayY, null);
+                catch (IllegalStateException e) {
+                    logger.log(Level.FINE, "Visualization window went away; stopping animation loop.", e);
+                    stop();
+                    break;
                 }
             }
-
-            if (isFullScreen && strategy.contentsLost()) {
-                logger.severe("Buffer strategy contents lost!");
+            else {
+                g = image.createGraphics();
             }
-            g.dispose();
+            // Take a single snapshot for the entire frame: the volatile reference can change
+            // mid-frame (a progress tick or metadata edit landing between the visualizer call
+            // and the overlay call), and we don't want a frame that mixes data from two
+            // different moments in time (Issue #107):
+            final VisualizationTrackInfo snapshot = trackInfo;
+
+            // Any unexpected failure inside the frame pipeline (for example, a misbehaving
+            // third-party visualizer) must not be allowed to kill our animation thread, so we
+            // catch and log rather than propagate (Issue #107):
+            try {
+                if (isRenderingPaused) {
+                    g.setColor(Color.BLACK);
+                    g.fillRect(0, 0, width, height); // please stand by
+                } else {
+                    effectiveVisualizer.renderFrame(g, snapshot);
+                }
+
+                // Draw a "paused" symbol in the center if the media player is paused:
+                if (AudioPanel.getInstance().getPanelState() == AudioPanel.PanelState.PAUSED) {
+                    Composite oldComposite = g.getComposite();
+                    g.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, 0.75f));
+                    g.setColor(Color.LIGHT_GRAY);
+                    int centerX = (int) (width / 2d);
+                    int centerY = (int) (height / 2d);
+                    g.fillRect(centerX - 75, centerY - 80, 50, 160);
+                    g.fillRect(centerX + 25, centerY - 80, 50, 160);
+                    g.setComposite(oldComposite);
+                }
+
+                // Render the text overlay if needed:
+                if (textOverlayEnabled) {
+                    overlayRenderCountdown -= animationSpeed.delayMs;
+                    if (overlayRenderCountdown <= 0) {
+                        overlayRenderCountdown = 1000; // 1s
+                        overlay.setTrackInfo(snapshot);
+                        textOverlay = overlay.render();
+                    }
+
+                    if (textOverlay != null) {
+                        int overlayBottom = height;
+                        if (effectiveVisualizer.reserveBottomGutter()) {
+                            overlayBottom = textBoxY;
+                        }
+                        overlayX += overlayDeltaX;
+                        if (overlayX > (width - textOverlay.getWidth())) {
+                            overlayX = width - textOverlay.getWidth();
+                            overlayDeltaX = -overlayDeltaX;
+                        }
+                        if (overlayX < 0) {
+                            overlayX = 0;
+                            overlayDeltaX = -overlayDeltaX;
+                        }
+                        overlayY += overlayDeltaY;
+                        if (overlayY > (overlayBottom - textOverlay.getHeight())) {
+                            overlayY = overlayBottom - textOverlay.getHeight();
+                            overlayDeltaY = -overlayDeltaY;
+                        }
+                        if (overlayY < 0) {
+                            overlayY = 0;
+                            overlayDeltaY = -overlayDeltaY;
+                        }
+
+                        // Display transparently if needed:
+                        g.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, overlay.getOpacity()));
+
+                        g.drawImage(textOverlay, overlayX, overlayY, null);
+                    }
+                }
+
+                if (isFullScreen && strategy.contentsLost()) {
+                    logger.severe("Buffer strategy contents lost!");
+                }
+            }
+            catch (RuntimeException e) {
+                if (!hasWarnedOnFrameException) {
+                    hasWarnedOnFrameException = true;
+                    logger.log(Level.SEVERE,
+                               "Unexpected error while rendering a visualization frame;"
+                                   + " skipping to the next frame (this is only shown ONCE per visualization).",
+                               e);
+                }
+            }
+            finally {
+                g.dispose();
+            }
 
             if (isFullScreen) {
-                strategy.show();
-            } else {
+                // Issue #117 (cont.): the window can also be disposed between getDrawGraphics()
+                // and show(), so this call needs the same graceful handling:
+                try {
+                    strategy.show();
+                }
+                catch (IllegalStateException e) {
+                    logger.log(Level.FINE, "Visualization window went away mid-frame; stopping animation loop.", e);
+                    stop();
+                    break;
+                }
+            }
+            else {
                 imagePanel.setImage(image);
             }
 
@@ -422,22 +475,43 @@ public class VisualizationThread implements Runnable {
             if (visualizerRotationEnabled && visualizerRotation.size() > 1 && !isFileTriggerActive) {
                 long now = System.currentTimeMillis();
                 if ((now - lastVisualizerRotationMS) > visualizerRotationIntervalMS) {
-                    lastVisualizerRotationMS = now;
-                    logger.info("Rotating to next visualizer");
-                    int index = getCurrentVisualizerIndex() + 1;
-                    if (index >= visualizerRotation.size()) {
-                        index = 0;
+                    // A misbehaving visualizer must not be able to kill our animation thread
+                    // here either (Issue #107):
+                    VisualizationManager.Visualizer previousVisualizer = effectiveVisualizer;
+                    try {
+                        lastVisualizerRotationMS = now;
+                        logger.info("Rotating to next visualizer");
+                        int index = getCurrentVisualizerIndex() + 1;
+                        if (index >= visualizerRotation.size()) {
+                            index = 0;
+                        }
+                        effectiveVisualizer.stop();
+                        effectiveVisualizer = visualizerRotation.get(index);
+                        effectiveVisualizer.initialize(width, height);
                     }
-                    effectiveVisualizer.stop();
-                    effectiveVisualizer = visualizerRotation.get(index);
-                    effectiveVisualizer.initialize(width, height);
+                    catch (RuntimeException e) {
+                        // The rotation failed somewhere mid-swap (most likely the new
+                        // visualizer blew up during initialize), which can leave us holding a
+                        // stopped visualizer and pointing at a half-initialized one. Restore
+                        // the previous visualizer and re-initialize it so the render loop
+                        // keeps something usable:
+                        logger.log(Level.SEVERE, "Unexpected error while rotating visualizers; "
+                            + "reverting to the previous visualizer.", e);
+                        try {
+                            effectiveVisualizer = previousVisualizer;
+                            previousVisualizer.initialize(width, height);
+                        }
+                        catch (RuntimeException restoreFailed) {
+                            logger.log(Level.SEVERE, "Could not restore the previous visualizer either; "
+                                + "rotation disabled until next restart.", restoreFailed);
+                        }
+                    }
                 }
             }
         }
 
         effectiveVisualizer.stop();
         effectiveVisualizer = null;
-        AudioMetadata.removeChangeListener(onMetadataChange);
     }
 
     /**
@@ -470,27 +544,5 @@ public class VisualizationThread implements Runnable {
         }
         catch (InterruptedException ignored) {
         }
-    }
-
-    /**
-     * If an AudioMetadata instance changes while we're running, we need to check if it's
-     * the one we're currently displaying, and update our displayed metadata if so.
-     */
-    private void metadataChanged(AudioMetadata metadata) {
-        if (trackInfo != null && trackInfo.sourceFile != null) {
-            // If this is our track, update our track info metadata:
-            if (isSameFile(trackInfo, metadata.getSourceFile())) {
-                trackInfo.setTitle(metadata.getTitle());
-                trackInfo.setArtist(metadata.getAuthor());
-                trackInfo.setAlbum(metadata.getAlbum());
-            }
-        }
-    }
-
-    private static boolean isSameFile(VisualizationTrackInfo trackInfo, File file) {
-        if (trackInfo == null || trackInfo.getSourceFile() == null || file == null) {
-            return false;
-        }
-        return trackInfo.getSourceFile().equals(file);
     }
 }

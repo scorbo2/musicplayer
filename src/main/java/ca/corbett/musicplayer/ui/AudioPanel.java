@@ -7,6 +7,7 @@ import ca.corbett.extras.image.ImagePanel;
 import ca.corbett.extras.image.ImagePanelConfig;
 import ca.corbett.musicplayer.actions.ReloadUIAction;
 import ca.corbett.musicplayer.audio.AudioData;
+import ca.corbett.musicplayer.audio.AudioMetadata;
 import ca.corbett.musicplayer.audio.AudioUtil;
 
 import javax.sound.sampled.LineUnavailableException;
@@ -27,6 +28,7 @@ import java.awt.image.BufferedImage;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.logging.Logger;
 
 /**
@@ -52,10 +54,15 @@ public class AudioPanel extends JPanel implements UIReloadable {
         IDLE, PLAYING, PAUSED
     }
 
-    private AudioData audioData;
+    private volatile AudioData audioData;
     private PlaybackThread playbackThread;
     private float playbackPosition; // 0f==start, 1f==end
-    private final VisualizationTrackInfo trackInfo;
+
+    // The most recent track info snapshot handed to the visualization window, or null if the
+    // window is not currently displaying one. Only ever accessed on the EDT. The snapshot
+    // itself is immutable, so it is safe for the visualization thread to read it from its
+    // render loop (Issue #107):
+    private VisualizationTrackInfo publishedTrackInfo;
     private volatile long currentRequestId;
     private volatile long activePlaybackRequestId;
     private volatile long playbackGeneration;
@@ -64,8 +71,15 @@ public class AudioPanel extends JPanel implements UIReloadable {
 
     private final ImagePanel imagePanel;
     private BufferedImage waveformImage;
-    private volatile boolean waveformRefreshInProgress;
-    private volatile boolean waveformRefreshPending;
+
+    // Monotonically increasing counter used to discard waveform renders that were submitted for
+    // an older set of waveform settings. Incremented on the EDT each time a settings-driven
+    // regeneration is requested (Issue #123). Every render result carries the generation it was
+    // submitted under, and is only applied if that is still the latest generation - this stops an
+    // in-flight render for stale settings from flashing on screen after a newer one has been
+    // requested. It is read by the render worker (keepGoing guard) and by the EDT (apply guard),
+    // so it must be volatile:
+    private volatile long waveformReloadGeneration;
 
     private final List<AudioPanelListener> panelListeners;
     private PanelState panelState;
@@ -109,17 +123,18 @@ public class AudioPanel extends JPanel implements UIReloadable {
         currentRequestId = 0L;
         activePlaybackRequestId = 0L;
         playbackGeneration = 0L;
-        trackInfo = new VisualizationTrackInfo();
-        trackInfo.reset();
+        publishedTrackInfo = null;
         panelListeners = new ArrayList<>();
-        waveformRefreshInProgress = false;
-        waveformRefreshPending = false;
 
         // Lay out the UI:
         initComponents();
 
         // Register to receive reloadUI events:
         ReloadUIAction.getInstance().registerReloadable(this);
+
+        // Listen for metadata edits made elsewhere in the app (ID3 editor, lyrics editor),
+        // so we can republish an updated snapshot to the visualization window (Issue #107):
+        AudioMetadata.addChangeListener(this::metadataChanged);
     }
 
     public static AudioPanel getInstance() {
@@ -186,55 +201,76 @@ public class AudioPanel extends JPanel implements UIReloadable {
         play();
     }
 
+    /**
+     * Asks the background renderer to rasterize the waveform for the given request.
+     * <p>
+     * Requests are coalesced by {@link WaveformRenderer}, so it is both safe and cheap to call
+     * this repeatedly: at most one render is in flight and at most one is queued, and any
+     * queued request is replaced by the most recent one. We no longer track "in progress" and
+     * "pending" flags of our own, because the renderer's single-slot queue is exactly the same
+     * mechanism with far fewer ways to get it wrong.
+     * </p>
+     *
+     * @param requestId The request that this refresh is being made on behalf of.
+     */
     public void refreshWaveformForRequest(long requestId) {
-        if (audioData == null || currentRequestId != requestId || !AudioLoadCoordinator.getInstance().isCurrentRequest(requestId)) {
+        if (!isRenderableRequest(requestId)) {
             return;
         }
 
-        if (waveformRefreshInProgress) {
-            waveformRefreshPending = true;
+        AudioData dataToRender = audioData;
+        WaveformRenderer.getInstance().requestRender(new WaveformRenderer.RenderRequest(
+                dataToRender,
+                () -> isRenderableRequest(requestId),
+                image -> applyRenderedWaveform(requestId, dataToRender, image)));
+    }
+
+    /**
+     * Returns true if the given request still describes the track we are showing, and is
+     * therefore worth rendering (or worth applying a previously rendered image for).
+     */
+    private boolean isRenderableRequest(long requestId) {
+        return audioData != null
+            && currentRequestId == requestId
+            && AudioLoadCoordinator.getInstance().isCurrentRequest(requestId);
+    }
+
+    /**
+     * Applies a freshly rendered waveform image. Invoked on the EDT by {@link WaveformRenderer}.
+     *
+     * @param requestId The request the render was made for.
+     * @param renderedFor The data that was actually rendered, used to spot a track change.
+     * @param image The rendered image, or null if there was nothing to render.
+     */
+    private void applyRenderedWaveform(long requestId, AudioData renderedFor, BufferedImage image) {
+        // A null image just means no peak buckets had been collected yet, which is entirely
+        // normal early in a track's life. Nothing to draw, so nothing to do.
+        if (image == null) {
             return;
         }
 
-        waveformRefreshInProgress = true;
-        waveformRefreshPending = false;
-        AudioData requestedData = audioData;
-        Thread worker = new Thread(() -> {
-            BufferedImage rendered = requestedData.generateWaveformImageSnapshot();
-            SwingUtilities.invokeLater(() -> {
-                try {
-                    if (audioData == requestedData
-                        && currentRequestId == requestId
-                        && AudioLoadCoordinator.getInstance().isCurrentRequest(requestId)) {
-                        waveformImage = rendered;
-                        redrawWaveform();
-                    }
-                }
-                finally {
-                    waveformRefreshInProgress = false;
-                    if (waveformRefreshPending) {
-                        waveformRefreshPending = false;
-                        refreshWaveformForRequest(requestId);
-                    }
-                }
-            });
-        }, "musicplayer-waveform-refresh");
-        worker.setDaemon(true);
-        worker.start();
+        // Only apply it if nothing has superseded this render since we submitted it:
+        if (audioData == renderedFor && isRenderableRequest(requestId)) {
+            waveformImage = image;
+            redrawWaveform();
+        }
     }
 
     private void setAudioDataInternal(AudioData data) {
         // If we already had data, make sure we're stopped:
         if (audioData != null || panelState != PanelState.IDLE) {
+            // stop() publishes a null track info snapshot, so the visualization window stops
+            // displaying the old track (Issue #107):
             stop(false);
             audioData = null;
-            trackInfo.reset();
         }
+
+        // Any render still queued belongs to the track we just threw away, so drop it rather
+        // than let the worker render an image we are never going to display.
+        WaveformRenderer.getInstance().cancelPending();
 
         // If the new data is null, switch on the idle animation:
         if (data == null) {
-            waveformRefreshInProgress = false;
-            waveformRefreshPending = false;
             AudioPanelIdleAnimation.getInstance().go();
             return;
         }
@@ -246,14 +282,20 @@ public class AudioPanel extends JPanel implements UIReloadable {
         playbackPosition = 0f;
         redrawWaveform();
         NowPlayingPanel.getInstance().setNowPlaying(data);
-        trackInfo.reset();
-        trackInfo.setSourceFile(data.getSourceFile());
-        trackInfo.setArtist(data.getMetadata().getAuthor());
-        trackInfo.setTitle(data.getMetadata().getTitle());
-        trackInfo.setAlbum(data.getMetadata().getAlbum());
-        trackInfo.setCurrentTimeSeconds(0);
-        trackInfo.setTotalTimeSeconds(audioData.getDurationSeconds());
-        fireAudioLoadedEvent(trackInfo);
+
+        // Build a fresh, immutable snapshot for the newly loaded track (Issue #107). We
+        // deliberately do not publish it to the visualization window here: as before, the
+        // window only picks up track info on the first playback progress tick, or on a
+        // metadata change while it is already displaying this track:
+        VisualizationTrackInfo newTrackInfo = new VisualizationTrackInfo.Builder()
+            .sourceFile(data.getSourceFile())
+            .artist(data.getMetadata().getAuthor())
+            .title(data.getMetadata().getTitle())
+            .album(data.getMetadata().getAlbum())
+            .currentTimeSeconds(0)
+            .totalTimeSeconds(audioData.getDurationSeconds())
+            .build();
+        fireAudioLoadedEvent(newTrackInfo);
     }
 
     /**
@@ -382,7 +424,7 @@ public class AudioPanel extends JPanel implements UIReloadable {
             AudioLoadCoordinator.getInstance().cancelPendingRequests();
         }
 
-        VisualizationWindow.getInstance().setTrackInfo(null);
+        publishTrackInfo(null);
         setPlaybackPosition(0);
         markPosition = 0f; // arbitrary decision - "stop" should clear any current mark position
         redrawWaveform();
@@ -467,13 +509,83 @@ public class AudioPanel extends JPanel implements UIReloadable {
         regenerateWaveformImage();
     }
 
+    /**
+     * Forces a regeneration of the waveform currently on display, for example after the user
+     * changes the waveform settings (colours, resolution, width limit and so on) in the settings
+     * dialog.
+     * <p>
+     * The rasterization itself happens off the EDT on the shared {@link WaveformRenderer} worker,
+     * and the resulting image is applied on the EDT once it is ready. This method therefore
+     * returns immediately and does <em>not</em> guarantee that the waveform image has been updated
+     * by the time it returns. That was the bug in Issue #123: the full waveform used to be rendered
+     * synchronously on the EDT, which froze the UI for long tracks or high-resolution settings - a
+     * hard block of well over a second in the worst case.
+     * </p>
+     * <p>
+     * Requests are coalesced by the renderer (latest wins), so it is both safe and cheap to call
+     * this repeatedly. Results for a track that has since been replaced are discarded.
+     * </p>
+     */
     public void regenerateWaveformImage() {
-        if (audioData == null) {
+        // Capture the track we are regenerating for, so the background render and its guards all
+        // operate against one stable reference rather than re-reading the field later:
+        AudioData dataToRender = audioData;
+        if (dataToRender == null) {
             return;
         }
 
-        waveformImage = audioData.regenerateWaveformImage(); // force redraw
-        redrawWaveform();
+        // Stamp this request with the current reload generation. If another regeneration is
+        // requested before this one completes, the generation moves on and this result is dropped
+        // instead of flashing stale settings on screen (Issue #123):
+        long generationForThisRender = ++waveformReloadGeneration;
+
+        WaveformRenderer.getInstance().requestRender(new WaveformRenderer.RenderRequest(
+            dataToRender,
+            // Drop the request before rendering it if the track has been swapped out, or if a newer
+            // settings change has already superseded it:
+            () -> isRenderStillCurrent(audioData, waveformReloadGeneration, dataToRender, generationForThisRender),
+            image -> applyReloadedWaveform(dataToRender, generationForThisRender, image)));
+    }
+
+    /**
+     * Applies a waveform image produced by a settings-driven regeneration. Invoked on the EDT by
+     * {@link WaveformRenderer}. The image is only applied if the track we rendered is still the one
+     * on display, and no newer regeneration request has superseded it.
+     *
+     * @param renderedFor         The track this image was rendered for.
+     * @param submittedGeneration The reload generation this render was submitted under.
+     * @param image               The rendered image, or null if there was nothing to render.
+     */
+    private void applyReloadedWaveform(AudioData renderedFor, long submittedGeneration, BufferedImage image) {
+        // A null image just means there were no peak buckets to render yet, which is normal early
+        // in a track's life. Nothing to draw, so nothing to do:
+        if (image == null) {
+            return;
+        }
+
+        // Only apply it if nothing has superseded this render since we submitted it:
+        if (isRenderStillCurrent(audioData, waveformReloadGeneration, renderedFor, submittedGeneration)) {
+            waveformImage = image;
+            redrawWaveform();
+        }
+    }
+
+    /**
+     * Answers the single question that governs whether a waveform render is still worth keeping:
+     * has anything superseded it since it was submitted? A render is superseded if the track it was
+     * made for is no longer the one on display, or if a newer settings-driven regeneration has
+     * moved the reload generation on (Issue #123). This is the one source of truth for that
+     * decision, shared by the pre-render {@code keepGoing} guard and the post-render apply check.
+     *
+     * @param displayedTrack    The track currently on display, or null if the panel is empty.
+     * @param currentGeneration The panel's current waveform reload generation.
+     * @param submittedTrack    The track the render in question was submitted for.
+     * @param submittedGeneration The reload generation the render was submitted under.
+     * @return True if the render is still current and should be rendered and/or applied.
+     */
+    static boolean isRenderStillCurrent(AudioData displayedTrack, long currentGeneration,
+                                        AudioData submittedTrack, long submittedGeneration) {
+        return displayedTrack == submittedTrack && currentGeneration == submittedGeneration;
     }
 
     /**
@@ -548,6 +660,57 @@ public class AudioPanel extends JPanel implements UIReloadable {
     }
 
     /**
+     * Publishes a new track info snapshot to the visualization window, and remembers it as
+     * the current one. Pass null to indicate that nothing is currently playing.
+     * <p>
+     * This must be invoked on the EDT. The visualization thread receives the snapshot through
+     * a volatile reference, so it is safe for it to read the snapshot from its render loop
+     * (Issue #107).
+     * </p>
+     *
+     * @param info The snapshot to publish, or null for nothing playing.
+     */
+    private void publishTrackInfo(VisualizationTrackInfo info) {
+        publishedTrackInfo = info;
+        VisualizationWindow.getInstance().setTrackInfo(info);
+    }
+
+    /**
+     * Handles metadata edits made elsewhere in the app - such as the ID3 editor or the lyrics
+     * editor - which are broadcast by AudioMetadata. If the edited track is the one the
+     * visualization window is currently displaying, we publish an updated snapshot so the
+     * change becomes visible there. May be invoked from any thread (AudioMetadata fires change
+     * events on whichever thread called saveMetadata), so it defers its work to the EDT if
+     * needed.
+     *
+     * @param changed The metadata that was changed.
+     */
+    private void metadataChanged(AudioMetadata changed) {
+        // Everything below touches EDT-owned state (audioData, publishedTrackInfo), but
+        // AudioMetadata doesn't promise us the EDT - so hop over if we're not already there
+        // (Issue #107):
+        if (!SwingUtilities.isEventDispatchThread()) {
+            SwingUtilities.invokeLater(() -> metadataChanged(changed));
+            return;
+        }
+
+        if (audioData == null || publishedTrackInfo == null) {
+            return; // nothing loaded, or the window is not displaying anything
+        }
+        if (!Objects.equals(publishedTrackInfo.getSourceFile(), changed.getSourceFile())) {
+            return; // the edited track is not the one being displayed
+        }
+
+        // Publish an updated snapshot, carrying over the current playback time from the
+        // snapshot we're updating (Issue #107):
+        publishTrackInfo(new VisualizationTrackInfo.Builder(publishedTrackInfo)
+            .title(changed.getTitle())
+            .artist(changed.getAuthor())
+            .album(changed.getAlbum())
+            .build());
+    }
+
+    /**
      * Notifies all listeners that our state has changed.
      */
     private void fireStateChangedEvent() {
@@ -607,10 +770,22 @@ public class AudioPanel extends JPanel implements UIReloadable {
 
                 runIfCurrentOnEdt(requestId, generation, () -> {
                     setPlaybackPosition(pos);
-                    trackInfo.setSourceFile(audioData.getSourceFile());
-                    trackInfo.setCurrentTimeSeconds((int) (curMillis / 1000));
-                    trackInfo.setTotalTimeSeconds(audioData.getDurationSeconds());
-                    VisualizationWindow.getInstance().setTrackInfo(trackInfo);
+
+                    // Build a new immutable snapshot for this progress tick (Issue #107). We
+                    // seed it from the last snapshot we published - if any - so that metadata
+                    // edits made during playback are not lost, and fall back to the loaded
+                    // track's metadata for the very first tick:
+                    VisualizationTrackInfo.Builder builder = (publishedTrackInfo == null)
+                        ? new VisualizationTrackInfo.Builder()
+                              .sourceFile(audioData.getSourceFile())
+                              .title(audioData.getMetadata().getTitle())
+                              .artist(audioData.getMetadata().getAuthor())
+                              .album(audioData.getMetadata().getAlbum())
+                        : new VisualizationTrackInfo.Builder(publishedTrackInfo);
+                    publishTrackInfo(builder
+                        .currentTimeSeconds((int) (curMillis / 1000))
+                        .totalTimeSeconds(audioData.getDurationSeconds())
+                        .build());
                 });
                 return true;
             }
