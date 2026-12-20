@@ -6,6 +6,7 @@ Version 4.2 [TODO - release date] - Maintenance release
   #119 - Fix minor rendering issues in visualizer overlay
   #117 - Fix intermittent error when stopping visualization
   #108 - Reuse a single worker thread for waveform rendering
+  #107 - Fix thread-safety issue with visualization track info
 
 Version 4.1 [2026-06-24] - Maintenance release
   #112 - Upgrade to swing-extras 3.0 / Java 25
