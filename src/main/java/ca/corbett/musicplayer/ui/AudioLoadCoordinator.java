@@ -21,6 +21,7 @@ import java.util.logging.Logger;
 public final class AudioLoadCoordinator {
 
     private static final long MIN_WAVEFORM_REFRESH_INTERVAL_MS = 500;
+    private static final long WORKER_JOIN_TIMEOUT_MS = 2000;
 
     private static final Logger logger = Logger.getLogger(AudioLoadCoordinator.class.getName());
     private static AudioLoadCoordinator instance;
@@ -101,6 +102,37 @@ public final class AudioLoadCoordinator {
         }
         stopWaveformBuild();
         workerThread.interrupt();
+    }
+
+    /**
+     * Test hook: shuts down the current singleton (if any), waits for its worker thread to
+     * actually exit, and clears the static reference so the next {@link #getInstance()} hands
+     * out a pristine coordinator.
+     * <p>
+     * Cancellation alone cannot isolate a singleton that owns a background thread: the worker
+     * may grab and start processing a request in the window between {@link #requestLoad(File)}
+     * and {@link #cancelPendingRequests()}, with side effects landing on the EDT. Tests need a
+     * hard reset, not a polite one.
+     * </p>
+     */
+    static synchronized void resetForTesting() {
+        if (instance == null) {
+            return;
+        }
+
+        instance.shutdown();
+        try {
+            instance.workerThread.join(WORKER_JOIN_TIMEOUT_MS);
+            if (instance.workerThread.isAlive()) {
+                logger.log(Level.WARNING,
+                           "AudioLoadCoordinator worker did not exit within {0} ms during reset",
+                           WORKER_JOIN_TIMEOUT_MS);
+            }
+        }
+        catch (InterruptedException exc) {
+            Thread.currentThread().interrupt();
+        }
+        instance = null;
     }
 
     private void processRequests() {

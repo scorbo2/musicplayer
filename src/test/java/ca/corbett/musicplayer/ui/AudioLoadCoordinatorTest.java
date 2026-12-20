@@ -1,9 +1,13 @@
 package ca.corbett.musicplayer.ui;
 
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import javax.swing.SwingUtilities;
 import java.io.File;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -12,13 +16,40 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class AudioLoadCoordinatorTest {
 
+    private static final Logger logger = Logger.getLogger(AudioLoadCoordinatorTest.class.getName());
+
     private AudioLoadCoordinator coordinator;
 
     @BeforeEach
     void setUp() {
+        // Every test gets a brand-new coordinator (Issue #109): the previous instance's worker
+        // thread is shut down and joined, so no stray thread, pending request, or waveform
+        // state can leak in from an earlier test.
+        AudioLoadCoordinator.resetForTesting();
         coordinator = AudioLoadCoordinator.getInstance();
-        // Cancel any pending requests to start each test from a clean, known state.
-        coordinator.cancelPendingRequests();
+    }
+
+    @AfterEach
+    void tearDown() {
+        // Leave no trace: kill the singleton's worker, then flush any EDT tasks it may have
+        // queued. The flush lambda is empty; its job is purely to make sure any stray tasks
+        // execute (and see a dead coordinator) before the next test starts.
+        AudioLoadCoordinator.resetForTesting();
+        drainEventQueue();
+    }
+
+    private static void drainEventQueue() {
+        try {
+            SwingUtilities.invokeAndWait(() -> { });
+        }
+        catch (InterruptedException exc) {
+            Thread.currentThread().interrupt();
+        }
+        catch (Exception exc) {
+            // Best effort: if the EDT refuses to cooperate during cleanup, there is nothing
+            // useful left to do but let the next test start from a clean slate anyway.
+            logger.log(Level.FINE, "Unable to drain the EDT during test cleanup", exc);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -93,7 +124,7 @@ class AudioLoadCoordinatorTest {
         // THEN isCurrentRequest should return true for that id:
         assertTrue(coordinator.isCurrentRequest(id), "The freshly issued id should be current");
 
-        coordinator.cancelPendingRequests(); // cleanup
+        coordinator.cancelPendingRequests(); // prevent background processing
     }
 
     @Test
@@ -170,9 +201,6 @@ class AudioLoadCoordinatorTest {
         // THEN a non-forced refresh should be throttled:
         assertTrue(coordinator.isWaveformRefreshThrottled(false),
                    "Waveform refresh should be throttled when a refresh is already queued");
-
-        // Cleanup
-        coordinator.cancelPendingRequests();
     }
 
     @Test
@@ -183,9 +211,6 @@ class AudioLoadCoordinatorTest {
         // THEN a non-forced refresh should be throttled (within the minimum interval):
         assertTrue(coordinator.isWaveformRefreshThrottled(false),
                    "Waveform refresh should be throttled when the last refresh was very recent");
-
-        // Cleanup
-        coordinator.cancelPendingRequests();
     }
 
     @Test
@@ -209,8 +234,5 @@ class AudioLoadCoordinatorTest {
         // THEN the refresh should NOT be throttled regardless:
         assertFalse(coordinator.isWaveformRefreshThrottled(true),
                     "A forced waveform refresh should never be throttled");
-
-        // Cleanup
-        coordinator.cancelPendingRequests();
     }
 }
