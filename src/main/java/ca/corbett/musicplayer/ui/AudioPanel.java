@@ -7,6 +7,7 @@ import ca.corbett.extras.image.ImagePanel;
 import ca.corbett.extras.image.ImagePanelConfig;
 import ca.corbett.musicplayer.actions.ReloadUIAction;
 import ca.corbett.musicplayer.audio.AudioData;
+import ca.corbett.musicplayer.audio.AudioMetadata;
 import ca.corbett.musicplayer.audio.AudioUtil;
 
 import javax.sound.sampled.LineUnavailableException;
@@ -27,6 +28,7 @@ import java.awt.image.BufferedImage;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.logging.Logger;
 
 /**
@@ -55,7 +57,12 @@ public class AudioPanel extends JPanel implements UIReloadable {
     private AudioData audioData;
     private PlaybackThread playbackThread;
     private float playbackPosition; // 0f==start, 1f==end
-    private final VisualizationTrackInfo trackInfo;
+
+    // The most recent track info snapshot handed to the visualization window, or null if the
+    // window is not currently displaying one. Only ever accessed on the EDT. The snapshot
+    // itself is immutable, so it is safe for the visualization thread to read it from its
+    // render loop (Issue #107):
+    private VisualizationTrackInfo publishedTrackInfo;
     private volatile long currentRequestId;
     private volatile long activePlaybackRequestId;
     private volatile long playbackGeneration;
@@ -107,8 +114,7 @@ public class AudioPanel extends JPanel implements UIReloadable {
         currentRequestId = 0L;
         activePlaybackRequestId = 0L;
         playbackGeneration = 0L;
-        trackInfo = new VisualizationTrackInfo();
-        trackInfo.reset();
+        publishedTrackInfo = null;
         panelListeners = new ArrayList<>();
 
         // Lay out the UI:
@@ -116,6 +122,10 @@ public class AudioPanel extends JPanel implements UIReloadable {
 
         // Register to receive reloadUI events:
         ReloadUIAction.getInstance().registerReloadable(this);
+
+        // Listen for metadata edits made elsewhere in the app (ID3 editor, lyrics editor),
+        // so we can republish an updated snapshot to the visualization window (Issue #107):
+        AudioMetadata.addChangeListener(this::metadataChanged);
     }
 
     public static AudioPanel getInstance() {
@@ -240,9 +250,10 @@ public class AudioPanel extends JPanel implements UIReloadable {
     private void setAudioDataInternal(AudioData data) {
         // If we already had data, make sure we're stopped:
         if (audioData != null || panelState != PanelState.IDLE) {
+            // stop() publishes a null track info snapshot, so the visualization window stops
+            // displaying the old track (Issue #107):
             stop(false);
             audioData = null;
-            trackInfo.reset();
         }
 
         // Any render still queued belongs to the track we just threw away, so drop it rather
@@ -262,14 +273,20 @@ public class AudioPanel extends JPanel implements UIReloadable {
         playbackPosition = 0f;
         redrawWaveform();
         NowPlayingPanel.getInstance().setNowPlaying(data);
-        trackInfo.reset();
-        trackInfo.setSourceFile(data.getSourceFile());
-        trackInfo.setArtist(data.getMetadata().getAuthor());
-        trackInfo.setTitle(data.getMetadata().getTitle());
-        trackInfo.setAlbum(data.getMetadata().getAlbum());
-        trackInfo.setCurrentTimeSeconds(0);
-        trackInfo.setTotalTimeSeconds(audioData.getDurationSeconds());
-        fireAudioLoadedEvent(trackInfo);
+
+        // Build a fresh, immutable snapshot for the newly loaded track (Issue #107). We
+        // deliberately do not publish it to the visualization window here: as before, the
+        // window only picks up track info on the first playback progress tick, or on a
+        // metadata change while it is already displaying this track:
+        VisualizationTrackInfo newTrackInfo = new VisualizationTrackInfo.Builder()
+            .sourceFile(data.getSourceFile())
+            .artist(data.getMetadata().getAuthor())
+            .title(data.getMetadata().getTitle())
+            .album(data.getMetadata().getAlbum())
+            .currentTimeSeconds(0)
+            .totalTimeSeconds(audioData.getDurationSeconds())
+            .build();
+        fireAudioLoadedEvent(newTrackInfo);
     }
 
     /**
@@ -398,7 +415,7 @@ public class AudioPanel extends JPanel implements UIReloadable {
             AudioLoadCoordinator.getInstance().cancelPendingRequests();
         }
 
-        VisualizationWindow.getInstance().setTrackInfo(null);
+        publishTrackInfo(null);
         setPlaybackPosition(0);
         markPosition = 0f; // arbitrary decision - "stop" should clear any current mark position
         redrawWaveform();
@@ -564,6 +581,57 @@ public class AudioPanel extends JPanel implements UIReloadable {
     }
 
     /**
+     * Publishes a new track info snapshot to the visualization window, and remembers it as
+     * the current one. Pass null to indicate that nothing is currently playing.
+     * <p>
+     * This must be invoked on the EDT. The visualization thread receives the snapshot through
+     * a volatile reference, so it is safe for it to read the snapshot from its render loop
+     * (Issue #107).
+     * </p>
+     *
+     * @param info The snapshot to publish, or null for nothing playing.
+     */
+    private void publishTrackInfo(VisualizationTrackInfo info) {
+        publishedTrackInfo = info;
+        VisualizationWindow.getInstance().setTrackInfo(info);
+    }
+
+    /**
+     * Handles metadata edits made elsewhere in the app - such as the ID3 editor or the lyrics
+     * editor - which are broadcast by AudioMetadata. If the edited track is the one the
+     * visualization window is currently displaying, we publish an updated snapshot so the
+     * change becomes visible there. May be invoked from any thread (AudioMetadata fires change
+     * events on whichever thread called saveMetadata), so it defers its work to the EDT if
+     * needed.
+     *
+     * @param changed The metadata that was changed.
+     */
+    private void metadataChanged(AudioMetadata changed) {
+        // Everything below touches EDT-owned state (audioData, publishedTrackInfo), but
+        // AudioMetadata doesn't promise us the EDT - so hop over if we're not already there
+        // (Issue #107):
+        if (!SwingUtilities.isEventDispatchThread()) {
+            SwingUtilities.invokeLater(() -> metadataChanged(changed));
+            return;
+        }
+
+        if (audioData == null || publishedTrackInfo == null) {
+            return; // nothing loaded, or the window is not displaying anything
+        }
+        if (!Objects.equals(publishedTrackInfo.getSourceFile(), changed.getSourceFile())) {
+            return; // the edited track is not the one being displayed
+        }
+
+        // Publish an updated snapshot, carrying over the current playback time from the
+        // snapshot we're updating (Issue #107):
+        publishTrackInfo(new VisualizationTrackInfo.Builder(publishedTrackInfo)
+            .title(changed.getTitle())
+            .artist(changed.getAuthor())
+            .album(changed.getAlbum())
+            .build());
+    }
+
+    /**
      * Notifies all listeners that our state has changed.
      */
     private void fireStateChangedEvent() {
@@ -623,10 +691,22 @@ public class AudioPanel extends JPanel implements UIReloadable {
 
                 runIfCurrentOnEdt(requestId, generation, () -> {
                     setPlaybackPosition(pos);
-                    trackInfo.setSourceFile(audioData.getSourceFile());
-                    trackInfo.setCurrentTimeSeconds((int) (curMillis / 1000));
-                    trackInfo.setTotalTimeSeconds(audioData.getDurationSeconds());
-                    VisualizationWindow.getInstance().setTrackInfo(trackInfo);
+
+                    // Build a new immutable snapshot for this progress tick (Issue #107). We
+                    // seed it from the last snapshot we published - if any - so that metadata
+                    // edits made during playback are not lost, and fall back to the loaded
+                    // track's metadata for the very first tick:
+                    VisualizationTrackInfo.Builder builder = (publishedTrackInfo == null)
+                        ? new VisualizationTrackInfo.Builder()
+                              .sourceFile(audioData.getSourceFile())
+                              .title(audioData.getMetadata().getTitle())
+                              .artist(audioData.getMetadata().getAuthor())
+                              .album(audioData.getMetadata().getAlbum())
+                        : new VisualizationTrackInfo.Builder(publishedTrackInfo);
+                    publishTrackInfo(builder
+                        .currentTimeSeconds((int) (curMillis / 1000))
+                        .totalTimeSeconds(audioData.getDurationSeconds())
+                        .build());
                 });
                 return true;
             }
