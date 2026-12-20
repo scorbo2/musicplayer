@@ -72,6 +72,15 @@ public class AudioPanel extends JPanel implements UIReloadable {
     private final ImagePanel imagePanel;
     private BufferedImage waveformImage;
 
+    // Monotonically increasing counter used to discard waveform renders that were submitted for
+    // an older set of waveform settings. Incremented on the EDT each time a settings-driven
+    // regeneration is requested (Issue #123). Every render result carries the generation it was
+    // submitted under, and is only applied if that is still the latest generation - this stops an
+    // in-flight render for stale settings from flashing on screen after a newer one has been
+    // requested. It is read by the render worker (keepGoing guard) and by the EDT (apply guard),
+    // so it must be volatile:
+    private volatile long waveformReloadGeneration;
+
     private final List<AudioPanelListener> panelListeners;
     private PanelState panelState;
 
@@ -500,13 +509,83 @@ public class AudioPanel extends JPanel implements UIReloadable {
         regenerateWaveformImage();
     }
 
+    /**
+     * Forces a regeneration of the waveform currently on display, for example after the user
+     * changes the waveform settings (colours, resolution, width limit and so on) in the settings
+     * dialog.
+     * <p>
+     * The rasterization itself happens off the EDT on the shared {@link WaveformRenderer} worker,
+     * and the resulting image is applied on the EDT once it is ready. This method therefore
+     * returns immediately and does <em>not</em> guarantee that the waveform image has been updated
+     * by the time it returns. That was the bug in Issue #123: the full waveform used to be rendered
+     * synchronously on the EDT, which froze the UI for long tracks or high-resolution settings - a
+     * hard block of well over a second in the worst case.
+     * </p>
+     * <p>
+     * Requests are coalesced by the renderer (latest wins), so it is both safe and cheap to call
+     * this repeatedly. Results for a track that has since been replaced are discarded.
+     * </p>
+     */
     public void regenerateWaveformImage() {
-        if (audioData == null) {
+        // Capture the track we are regenerating for, so the background render and its guards all
+        // operate against one stable reference rather than re-reading the field later:
+        AudioData dataToRender = audioData;
+        if (dataToRender == null) {
             return;
         }
 
-        waveformImage = audioData.regenerateWaveformImage(); // force redraw
-        redrawWaveform();
+        // Stamp this request with the current reload generation. If another regeneration is
+        // requested before this one completes, the generation moves on and this result is dropped
+        // instead of flashing stale settings on screen (Issue #123):
+        long generationForThisRender = ++waveformReloadGeneration;
+
+        WaveformRenderer.getInstance().requestRender(new WaveformRenderer.RenderRequest(
+            dataToRender,
+            // Drop the request before rendering it if the track has been swapped out, or if a newer
+            // settings change has already superseded it:
+            () -> isRenderStillCurrent(audioData, waveformReloadGeneration, dataToRender, generationForThisRender),
+            image -> applyReloadedWaveform(dataToRender, generationForThisRender, image)));
+    }
+
+    /**
+     * Applies a waveform image produced by a settings-driven regeneration. Invoked on the EDT by
+     * {@link WaveformRenderer}. The image is only applied if the track we rendered is still the one
+     * on display, and no newer regeneration request has superseded it.
+     *
+     * @param renderedFor         The track this image was rendered for.
+     * @param submittedGeneration The reload generation this render was submitted under.
+     * @param image               The rendered image, or null if there was nothing to render.
+     */
+    private void applyReloadedWaveform(AudioData renderedFor, long submittedGeneration, BufferedImage image) {
+        // A null image just means there were no peak buckets to render yet, which is normal early
+        // in a track's life. Nothing to draw, so nothing to do:
+        if (image == null) {
+            return;
+        }
+
+        // Only apply it if nothing has superseded this render since we submitted it:
+        if (isRenderStillCurrent(audioData, waveformReloadGeneration, renderedFor, submittedGeneration)) {
+            waveformImage = image;
+            redrawWaveform();
+        }
+    }
+
+    /**
+     * Answers the single question that governs whether a waveform render is still worth keeping:
+     * has anything superseded it since it was submitted? A render is superseded if the track it was
+     * made for is no longer the one on display, or if a newer settings-driven regeneration has
+     * moved the reload generation on (Issue #123). This is the one source of truth for that
+     * decision, shared by the pre-render {@code keepGoing} guard and the post-render apply check.
+     *
+     * @param displayedTrack    The track currently on display, or null if the panel is empty.
+     * @param currentGeneration The panel's current waveform reload generation.
+     * @param submittedTrack    The track the render in question was submitted for.
+     * @param submittedGeneration The reload generation the render was submitted under.
+     * @return True if the render is still current and should be rendered and/or applied.
+     */
+    static boolean isRenderStillCurrent(AudioData displayedTrack, long currentGeneration,
+                                        AudioData submittedTrack, long submittedGeneration) {
+        return displayedTrack == submittedTrack && currentGeneration == submittedGeneration;
     }
 
     /**

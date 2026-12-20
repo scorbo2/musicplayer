@@ -3,6 +3,7 @@ https://github.com/scorbo2/musicplayer
 Author: Steve Corbett
 
 Version 4.2 [TODO - release date] - Maintenance release
+  #123 - Regenerate waveform off the EDT on UI reload
   #119 - Fix minor rendering issues in visualizer overlay
   #117 - Fix intermittent error when stopping visualization
   #108 - Reuse a single worker thread for waveform rendering
