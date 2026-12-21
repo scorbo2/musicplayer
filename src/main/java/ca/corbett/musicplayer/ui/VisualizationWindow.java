@@ -1,7 +1,5 @@
 package ca.corbett.musicplayer.ui;
 
-import ca.corbett.extras.image.ImagePanel;
-import ca.corbett.extras.image.ImagePanelConfig;
 import ca.corbett.extras.io.KeyStrokeManager;
 import ca.corbett.musicplayer.AppConfig;
 import ca.corbett.musicplayer.Version;
@@ -12,7 +10,6 @@ import javax.swing.JFrame;
 import javax.swing.JRootPane;
 import javax.swing.SwingUtilities;
 import java.awt.AWTException;
-import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.DisplayMode;
 import java.awt.Graphics;
@@ -74,7 +71,8 @@ public class VisualizationWindow implements UIReloadable {
         initializeDisplay();
         logger.log(Level.INFO, "isFullscreenSupported: {0}", isFullscreenSupported);
         if (!isFullscreenSupported) {
-            logger.warning("Full screen mode is not supported! Visualization will unfortunately not work very well :(");
+            logger.warning("Full screen mode is not supported on this display device;"
+                + " the visualizer will be unable to start.");
         }
     }
 
@@ -86,11 +84,12 @@ public class VisualizationWindow implements UIReloadable {
 
     /**
      * Prepares for visualization on whichever monitor has been selected in application preferences,
-     * assuming that monitor is available. Makes a best attempt to set up visualization, but will
-     * fall back to a windowed mode if something goes wrong. This method is safe to call multiple
-     * times, and in fact the intention here is that you can re-initialize if the user chooses a
-     * different monitor in application settings (of course it requires a restart of visualization,
-     * but not a restart of the application).
+     * assuming that monitor is available. Note that if the selected device does not support full
+     * screen mode, visualization will be unavailable entirely: the old windowed fallback was
+     * removed in Issue #129 because its performance was unusable. This method is safe to call
+     * multiple times, and in fact the intention here is that you can re-initialize if the user
+     * chooses a different monitor in application settings (of course it requires a restart of
+     * visualization, but not a restart of the application).
      */
     public void initializeDisplay() {
         DISPLAY preferredDisplay = AppConfig.getInstance().getPreferredVisualizationDisplay();
@@ -126,12 +125,12 @@ public class VisualizationWindow implements UIReloadable {
     }
 
     /**
-     * Starts fullscreen visualization mode. If fullscreen is not supported, we'll make a best effort
-     * to show a resizable visualization window, but performance will be terrible and this is not
-     * recommended. If fullscreen is supported, we'll use whichever monitor you've picked in
-     * application config (assuming you have more than one) and go fullscreen on that monitor.
-     * While in fullscreen mode, we will make efforts to prevent the screensaver from clicking on
-     * (but this is not guaranteed as we don't have much low-level control over the OS in Java by design).
+     * Starts fullscreen visualization mode on whichever monitor you've picked in application
+     * config (assuming you have more than one). If the selected device does not support full
+     * screen mode, visualization will not start at all: the old windowed fallback was removed
+     * in Issue #129 because its performance was unusable. While in fullscreen mode, we will
+     * make efforts to prevent the screensaver from clicking on (but this is not guaranteed as
+     * we don't have much low-level control over the OS in Java by design).
      */
     public void goFullScreen() {
         if (inactivityListener != null) {
@@ -143,19 +142,23 @@ public class VisualizationWindow implements UIReloadable {
             return;
         }
 
-        thread.setFullScreen(isFullscreenSupported);
+        // Issue #129: there is no windowed fallback any more. If the device can't do fullscreen,
+        // visualization simply can't start, and we say so rather than limping along in a mode
+        // we know to be unusably slow:
+        if (!isFullscreenSupported) {
+            logger.warning("Visualization requires full screen mode, which the selected display"
+                + " device does not support; ignoring the request to start visualization.");
+            return;
+        }
+
         visFrame = buildVisualizationWindow();
         keyStrokeManager = new KeyStrokeManager(visFrame);
         MainWindow.registerKeyStrokes(keyStrokeManager);
         thread.setVisFrame(visFrame);
-        if (isFullscreenSupported) {
-            GraphicsEnvironment env = GraphicsEnvironment.getLocalGraphicsEnvironment();
-            graphicsDevice = env.getScreenDevices()[AppConfig.getInstance().getPreferredVisualizationDisplay().monitorIndex];
-            DisplayMode displayMode = graphicsDevice.getDisplayMode();
-            thread.setSize(displayMode.getWidth(), displayMode.getHeight());
-        } else {
-            visFrame.setVisible(true);
-        }
+        GraphicsEnvironment env = GraphicsEnvironment.getLocalGraphicsEnvironment();
+        graphicsDevice = env.getScreenDevices()[AppConfig.getInstance().getPreferredVisualizationDisplay().monitorIndex];
+        DisplayMode displayMode = graphicsDevice.getDisplayMode();
+        thread.setSize(displayMode.getWidth(), displayMode.getHeight());
         logger.info("Starting visualization thread");
         SwingUtilities.invokeLater(new Runnable() {
             @Override
@@ -168,7 +171,9 @@ public class VisualizationWindow implements UIReloadable {
                     // If you set it too low, you get: https://github.com/scorbo2/musicplayer/issues/23
                     Thread.sleep(fullScreenModeSwitchDelay);
 
-                    visFrame.createBufferStrategy(2);
+                    // Issue #129: triple buffering. Cheap, and it smooths over the stutter that
+                    // shows up whenever a frame overruns the 25 ms budget at HIGH speed:
+                    visFrame.createBufferStrategy(3);
                     new Thread(thread).start();
                 }
                 catch (InterruptedException ignored) { }
@@ -190,9 +195,9 @@ public class VisualizationWindow implements UIReloadable {
 
             logger.info("Stopping visualization thread.");
             thread.stop();
-            if (isFullscreenSupported) {
-                graphicsDevice.setFullScreenWindow(null);
-            }
+            // (Issue #129: visualization now only ever starts in fullscreen mode, so this is
+            // no longer conditional on isFullscreenSupported):
+            graphicsDevice.setFullScreenWindow(null);
         }
 
         if (visFrame != null) {
@@ -211,16 +216,11 @@ public class VisualizationWindow implements UIReloadable {
      * changes the preferred display. So, I took a nuke-and-pave approach instead,
      * and rebuild the window with fresh settings each time we start visualization.
      * <p>
-     * If fullscreen mode is supported on this device, the returned window
-     * will be one that is ready for fullscreen mode (i.e. it will be undecorated
-     * and will be configured to ignore the usual repaint events). We will also
-     * make a best effort here to prevent the system screensaver from clicking on
-     * while the fullscreen window is up. No guarantees on that front.
-     * </p>
-     * <p>
-     * If fullscreen mode is not supported on this device, you'll get a regular
-     * JFrame which will have absolutely terrible performance. But, eh, it's
-     * better than nothing, I guess.
+     * The returned window is always one that is ready for fullscreen mode
+     * (i.e. it will be undecorated and will be configured to ignore the usual
+     * repaint events). We will also make a best effort here to prevent the
+     * system screensaver from clicking on while the fullscreen window is up.
+     * No guarantees on that front.
      * </p>
      *
      * @return A window ready for visualization.
@@ -229,12 +229,9 @@ public class VisualizationWindow implements UIReloadable {
         JFrame window = new JFrame(Version.NAME + " visualizer") {
             @Override
             public void paint(Graphics g) {
-                // Even though we setIgnoreRepaint, apparently we still need to prevent
-                // calling super.paint() if we're in full screen mode, or we can get all
-                // kinds of screen tearing and flickering.
-                if (!isFullscreenSupported) {
-                    super.paint(g);
-                }
+                // Even though we setIgnoreRepaint, apparently we still need to never call
+                // super.paint() here, or we can get all kinds of screen tearing and
+                // flickering. The render thread owns the entire frame via its BufferStrategy.
             }
         };
         window.setBackground(Color.BLACK);
@@ -243,44 +240,36 @@ public class VisualizationWindow implements UIReloadable {
         DisplayMode displayMode = graphicsDevice.getDisplayMode();
         window.setSize(displayMode.getWidth(), displayMode.getHeight()); // apparently initial size matters
 
-        if (isFullscreenSupported) {
-            // We don't need or want AWT paint messages as we will handle our own display:
-            window.setIgnoreRepaint(isFullscreenSupported);
-            window.getContentPane().setIgnoreRepaint(isFullscreenSupported);
+        // We don't need or want AWT paint messages as we will handle our own display:
+        window.setIgnoreRepaint(true);
+        window.getContentPane().setIgnoreRepaint(true);
 
-            // Also hide the mouse pointer:
-            window.getContentPane().setCursor(Toolkit.getDefaultToolkit().createCustomCursor(
-                    new BufferedImage(3, 3, BufferedImage.TYPE_INT_ARGB), new Point(0, 0), "null"));
+        // Also hide the mouse pointer:
+        window.getContentPane().setCursor(Toolkit.getDefaultToolkit().createCustomCursor(
+                new BufferedImage(3, 3, BufferedImage.TYPE_INT_ARGB), new Point(0, 0), "null"));
 
-            window.setUndecorated(true); // otherwise you get an ugly title bar/window controls
-            window.getRootPane().setWindowDecorationStyle(JRootPane.NONE);
-            if (inactivityListener != null) {
-                inactivityListener.stop();
+        window.setUndecorated(true); // otherwise you get an ugly title bar/window controls
+        window.getRootPane().setWindowDecorationStyle(JRootPane.NONE);
+        if (inactivityListener != null) {
+            inactivityListener.stop();
+        }
+        if (AppConfig.getInstance().isVisualizerScreensaverPreventionEnabled()) {
+            try {
+                Robot robot = new Robot();
+                inactivityListener = new InactivityListener(window, new AbstractAction() {
+                    @Override
+                    public void actionPerformed(ActionEvent e) {
+                        // jiggle mouse, mash keyboard, whatever, just stop the screensaver from clicking on:
+                        robot.keyPress(KeyEvent.VK_SHIFT);
+                        robot.keyRelease(KeyEvent.VK_SHIFT);
+                        robot.mouseMove(1, 1);
+                    }
+                });
+                inactivityListener.setRepeats(true);
+                inactivityListener.start();
+            } catch (AWTException ignored) {
+                logger.warning("Visualizer: Robot is unsupported. Can't disable screensaver during visualization :(");
             }
-            if (AppConfig.getInstance().isVisualizerScreensaverPreventionEnabled()) {
-                try {
-                    Robot robot = new Robot();
-                    inactivityListener = new InactivityListener(window, new AbstractAction() {
-                        @Override
-                        public void actionPerformed(ActionEvent e) {
-                            // jiggle mouse, mash keyboard, whatever, just stop the screensaver from clicking on:
-                            robot.keyPress(KeyEvent.VK_SHIFT);
-                            robot.keyRelease(KeyEvent.VK_SHIFT);
-                            robot.mouseMove(1, 1);
-                        }
-                    });
-                    inactivityListener.setRepeats(true);
-                    inactivityListener.start();
-                } catch (AWTException ignored) {
-                    logger.warning("Visualizer: Robot is unsupported. Can't disable screensaver during visualization :(");
-                }
-            }
-
-        } else {
-            window.setLayout(new BorderLayout());
-            ImagePanel imagePanel = new ImagePanel(ImagePanelConfig.createSimpleReadOnlyProperties());
-            window.add(imagePanel, BorderLayout.CENTER);
-            thread.setImagePanel(imagePanel);
         }
 
         // Add the key listener once:
@@ -316,7 +305,9 @@ public class VisualizationWindow implements UIReloadable {
                 // and so we'll just kill it.
                 // If there's more than one monitor, ignore this event as it's possible
                 // to leave the visualizer up on monitor 2 while doing stuff on monitor 1.
-                if (isFullscreenSupported && deviceCount == 1 && AppConfig.getInstance().isStopVisualizerOnFocusLost()) {
+                // (Issue #129: the isFullscreenSupported check that used to guard this is
+                // gone, because this window now only ever exists in fullscreen mode.)
+                if (deviceCount == 1 && AppConfig.getInstance().isStopVisualizerOnFocusLost()) {
                     stopFullScreen();
                 }
             }
