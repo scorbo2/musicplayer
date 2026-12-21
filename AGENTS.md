@@ -4,7 +4,7 @@
 
 ```
 mvn package          # Requires Java 25+
-java -jar target/musicplayer-4.2.jar   # Launch (after build)
+java -jar target/musicplayer-5.0.jar   # Launch (after build)
 ```
 
 Entry point: `ca.corbett.musicplayer.Main`

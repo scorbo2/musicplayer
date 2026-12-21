@@ -2,6 +2,9 @@ MusicPlayer Release Notes
 https://github.com/scorbo2/musicplayer
 Author: Steve Corbett
 
+Version 5.0 [TODO - release date] - Major visualizer release!
+  TODO release notes for 5.0 release go here
+
 Version 4.2 [2026-12-19] - Maintenance release
   #123 - Regenerate waveform off the EDT on UI reload
   #119 - Fix minor rendering issues in visualizer overlay
