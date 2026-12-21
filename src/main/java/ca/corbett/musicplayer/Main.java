@@ -7,6 +7,8 @@ import ca.corbett.musicplayer.ui.MainWindow;
 import com.formdev.flatlaf.FlatLightLaf;
 
 import javax.swing.SwingUtilities;
+import java.awt.GraphicsConfiguration;
+import java.awt.GraphicsEnvironment;
 import java.io.File;
 import java.io.IOException;
 import java.util.Arrays;
@@ -76,6 +78,7 @@ public class Main {
                    Version.FULL_NAME + " starting up: installDir={0}, settingsDir={1}, extensionsDir={2}",
                    new Object[]{Version.INSTALL_DIR, Version.SETTINGS_DIR, Version.EXTENSIONS_DIR});
         checkJavaRuntime();
+        logJava2DPipeline();
         LookAndFeelManager.installExtraLafs();
 
         // Instantiating AppConfig will also implicitly instantiate our ExtensionManager and
@@ -204,5 +207,44 @@ public class Main {
         }
 
         return "Unknown: " + vendor;
+    }
+
+    /**
+     * Log the graphics pipeline that's in effect (and what was requested).
+     * By default, we get a stock configuration good enough for desktop apps
+     * but not OpenGL accelerated. It turns out there's a JVM arg we can specify
+     * on startup that will make the JVM give us an OpenGL-accelerated one instead.
+     * No idea if this is supported on every JVM on every platform, so we'll
+     * log what we asked for and what we actually got.
+     * <p>
+     * On my Linux machine, we noticed a 2.15x framerate speedup by enabling this, so
+     * it's a huge boost to our visualizers if we can get it.
+     * </p>
+     */
+    private static void logJava2DPipeline() {
+        Logger logger = Logger.getLogger(Main.class.getName());
+
+        // What the launcher asked for (null if the flag wasn't set):
+        String requested = System.getProperty("sun.java2d.opengl");
+        if ("true".equals(requested)) {
+            logger.log(Level.INFO, "Requested accelerated Java2D pipeline");
+        }
+        else {
+            logger.log(Level.INFO, "Requested standard Java2D pipeline");
+        }
+
+        // What actually took effect. This touches AWT and so initializes the toolkit
+        // (harmless here — the app initializes it at startup anyway). Under the OpenGL
+        // pipeline on X11 this resolves to a GLX-based config; the default software
+        // pipeline resolves to an XR-based config. Exact class names are platform-dependent.
+        GraphicsConfiguration config = GraphicsEnvironment
+            .getLocalGraphicsEnvironment()
+            .getDefaultScreenDevice()
+            .getDefaultConfiguration();
+        if (config != null) {
+            logger.log(Level.INFO,
+                       "Active Java2D graphics configuration: {0}",
+                       config.getClass().getSimpleName());
+        }
     }
 }
