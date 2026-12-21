@@ -63,6 +63,7 @@ such as being able to right-click on audio files in your file explorer and selec
 - [Controlling log output](docs/user_guide_logging.md)
 - **NEW in 3.0 release:** [Dynamically discovering and installing extensions](docs/user_guide_extension_manager.md)
 - **NEW in 3.1 release:** [Single instance mode](docs/user_guide_single_instance_mode.md)
+- **NEW in 5.0 release:** [Accelerated graphics](docs/accelerated_graphics.md)
 
 ## Developer guide
 
