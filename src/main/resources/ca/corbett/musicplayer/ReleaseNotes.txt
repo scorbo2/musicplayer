@@ -3,6 +3,7 @@ https://github.com/scorbo2/musicplayer
 Author: Steve Corbett
 
 Version 5.0 [TODO - release date] - Major visualizer release!
+  #129 - Improved visualization performance; windowed fallback removed
   #128 - add graphics acceleration startup option and logging
 
 Version 4.2 [2026-12-19] - Maintenance release

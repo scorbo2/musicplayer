@@ -20,6 +20,7 @@ import ca.corbett.musicplayer.ui.VisualizationTrackInfo;
 
 import java.awt.Color;
 import java.awt.Graphics2D;
+import java.awt.RenderingHints;
 import java.awt.image.BufferedImage;
 import java.io.File;
 import java.io.IOException;
@@ -111,6 +112,21 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
         private static final String wavelengthPropName = "Visualizers.Rolling Waves.wavelength";
         private static final String waveSpeedPropName = "Visualizers.Rolling Waves.waveSpeed";
 
+        /**
+         * Issue #129: motion is now driven by elapsed time rather than per-frame increments, so
+         * the wave travels at the same speed regardless of the frame rate actually being achieved.
+         * We anchor the conversion to the render loop's default HIGH pacing (25 ms per frame,
+         * i.e. 40 fps) so the animation looks the same as the old frame-based code did on a
+         * machine that was keeping up with the loop.
+         */
+        private static final float NOMINAL_FRAME_SECONDS = 0.025f;
+
+        /**
+         * Issue #129: clamp the per-frame delta so a long stall (GC pause, debugger breakpoint,
+         * window occlusion) can't produce a huge catch-up jump when rendering resumes.
+         */
+        private static final float MAX_FRAME_DELTA_SECONDS = 0.25f;
+
         private Color startColor;
         private Color endColor;
         private DIRECTION direction;
@@ -118,7 +134,10 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
         private int waveSpeed;
         private Color[] gradientPrecompute;
         private BufferedImage buffer;
-        private int gradientPosition;
+        // Issue #129: fractional (was int) and advanced by elapsed time, not by a fixed
+        // amount per frame:
+        private float gradientPosition;
+        private long lastFrameNanos;
         int width;
         int height;
 
@@ -161,6 +180,7 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
         @Override
         public void initialize(int width, int height) {
             gradientPosition = 0;
+            lastFrameNanos = System.nanoTime(); // Issue #129: anchor for elapsed-time motion
             this.width = width;
             this.height = height;
 
@@ -191,7 +211,9 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
             // Precompute the gradient image itself:
             int bufferWidth = direction == DIRECTION.HORIZONTAL ? limit * 2 : width;
             int bufferHeight = direction == DIRECTION.HORIZONTAL ? height : limit * 2;
-            buffer = new BufferedImage(bufferWidth, bufferHeight, BufferedImage.TYPE_INT_ARGB);
+            // Issue #129: interpolateColor() only ever produces opaque colours, so the alpha
+            // channel of this buffer was pure waste (memory, and per-pixel compositing work):
+            buffer = new BufferedImage(bufferWidth, bufferHeight, BufferedImage.TYPE_INT_RGB);
             Graphics2D graphics = (Graphics2D) buffer.createGraphics();
             for (int i = 0; i < limit * 2; i++) {
                 graphics.setColor(gradientPrecompute[i]);
@@ -207,9 +229,9 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
 
         /**
          * Invoked by the Application's animation loop to draw a single frame of the animation.
-         * We use internal state variables to determine how far along in the gradient we are
-         * and draw as appropriate. Note we don't have to worry about timing of the loop here,
-         * that is handled by the Application.
+         * We advance the wave position based on elapsed time (via System.nanoTime) rather than
+         * by a fixed increment per frame, so the animation travels at a consistent speed no
+         * matter what frame rate the application happens to be achieving (Issue #129).
          *
          * @param graphics  A Graphics2D object we can use for drawing.
          * @param trackInfo Information about the currently playing track (ignored here).
@@ -217,36 +239,48 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
         @Override
         public void renderFrame(Graphics2D graphics, VisualizationTrackInfo trackInfo) {
 
+            // Issue #129: work out how far along in the gradient we are, based on the time
+            // that has actually elapsed since our previous frame:
+            long nowNanos = System.nanoTime();
+            float elapsedSeconds = (nowNanos - lastFrameNanos) / 1_000_000_000f;
+            lastFrameNanos = nowNanos;
+            if (elapsedSeconds > MAX_FRAME_DELTA_SECONDS) {
+                elapsedSeconds = MAX_FRAME_DELTA_SECONDS;
+            }
+            if (elapsedSeconds < 0) {
+                elapsedSeconds = 0; // defensive; a nanoTime delta shouldn't ever go backwards
+            }
+
             // Grab our configuration values:
             int limit = wavelength;
             int speed = waveSpeed;
 
-            // If our gradient is horizontal, fill from left to right:
-            if (direction == DIRECTION.HORIZONTAL) {
-                graphics.drawImage(buffer, -gradientPosition, 0, null);
-                graphics.drawImage(buffer, buffer.getWidth() - gradientPosition, 0, null);
+            // Note that we don't simply increment by one here, we want to increment by our
+            // "speed" config field scaled by elapsed time. This allows the user to set a value
+            // higher than one to make the animation "move" more rapidly, at a rate that is
+            // independent of the achieved frame rate:
+            gradientPosition += speed * elapsedSeconds / NOMINAL_FRAME_SECONDS;
+            if (gradientPosition >= (limit * 2)) {
+                gradientPosition %= (limit * 2);
+            }
+            int position = (int) gradientPosition;
 
-                for (int x = (buffer.getWidth() - gradientPosition); x < width; x += buffer.getWidth()) {
+            // If our gradient is horizontal, fill from left to right. Issue #129: the old code
+            // drew the second tile explicitly and then started its tiling loop on that same
+            // tile, drawing it twice. One tile up front, then loop for the rest:
+            if (direction == DIRECTION.HORIZONTAL) {
+                graphics.drawImage(buffer, -position, 0, null);
+                for (int x = buffer.getWidth() - position; x < width; x += buffer.getWidth()) {
                     graphics.drawImage(buffer, x, 0, null);
                 }
             }
 
             // Otherwise, fill from top to bottom:
             else {
-                graphics.drawImage(buffer, 0, -gradientPosition, null);
-                graphics.drawImage(buffer, 0, buffer.getHeight() - gradientPosition, null);
-
-                for (int y = (buffer.getHeight() - gradientPosition); y <= height; y += buffer.getHeight()) {
+                graphics.drawImage(buffer, 0, -position, null);
+                for (int y = buffer.getHeight() - position; y < height; y += buffer.getHeight()) {
                     graphics.drawImage(buffer, 0, y, null);
                 }
-            }
-
-            // Now increment our state variable. Note that we don't simply ++ here, we want to increment
-            // by our "speed" config field. This allows the user to set a value higher than one to make
-            // the animation "move" more rapidly:
-            gradientPosition += speed;
-            if (gradientPosition >= (limit * 2)) {
-                gradientPosition = 0;
             }
         }
 
@@ -349,6 +383,23 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
         BufferedImage image;
         private ImageScroller imageScroller;
         private volatile boolean isLoadInProgress;
+
+        // Issue #129: pre-scaled render cache. The source image used to be resampled to the
+        // destination size on every single frame; we now scale it once per track/size/mode
+        // change and blit the result at integer offsets thereafter. updateRenderCache() and
+        // the blit offsets are render-thread confined, but releaseRenderCache() also runs
+        // from reset(), which the image loader thread (setImageData) and the EDT (initialize/
+        // stop via setTrackInfo) can invoke. Those cross-thread invalidations are
+        // unsynchronized and best-effort: worst case is a harmless double flush and one
+        // wasted rebuild. This matches the pre-existing unsynchronized pattern of the
+        // image field itself, so we're not making anything worse:
+        private BufferedImage renderCacheImage;
+        private BufferedImage renderCacheSource; // identity of the source the cache was built from
+        private int renderCacheWidth;            // window width the cache was built for
+        private int renderCacheHeight;           // window height the cache was built for
+        private OversizeHandling renderCacheMode;
+        private int renderCacheX;                // integer blit offset for the cached image
+        private int renderCacheY;
 
         public AlbumArtVisualizer() {
             super(NAME);
@@ -517,47 +568,23 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
                     return;
                 }
 
-                // If we're set to stretch the image, do it:
-                if (oversizeHandling == OversizeHandling.STRETCH_TO_FIT) {
-                    g.drawImage(imageScroller.getImage(), 0, 0, width, height, null);
+                // Issue #129: the stretch-to-fit and scale-to-fit paths used to resample the
+                // source image on every single frame, even when nothing had changed. We now
+                // scale the source once (whenever the track, window size, or mode changes) and
+                // blit the cached result at integer offsets:
+                boolean canUseRenderCache = oversizeHandling == OversizeHandling.STRETCH_TO_FIT
+                                            || oversizeHandling == OversizeHandling.SCALE_TO_FIT
+                                            || (image.getWidth() <= width && image.getHeight() <= height);
+                if (canUseRenderCache) {
+                    updateRenderCache(image);
+                    if (renderCacheImage != null) {
+                        g.drawImage(renderCacheImage, renderCacheX, renderCacheY, null);
+                    }
                 }
 
-                // Otherwise, check to see if a scale is necessary:
-                else if (oversizeHandling == OversizeHandling.SCALE_TO_FIT || (image.getWidth() <= width && image.getHeight() <= height)) {
-                    float zoomFactor;
-                    float imgAspect = (float)image.getWidth() / (float)image.getHeight();
-                    float myAspect = (float)width / (float)height;
-                    if (imgAspect >= 1.0) {
-                        if (myAspect >= imgAspect) {
-                            zoomFactor = (float)height / image.getHeight();
-                        }
-                        else {
-                            zoomFactor = (float)width / image.getWidth();
-                        }
-                    }
-                    else {
-                        if (myAspect <= imgAspect) {
-                            zoomFactor = (float)width / image.getWidth();
-                        }
-                        else {
-                            zoomFactor = (float)height / image.getHeight();
-                        }
-                    }
-
-                    if (zoomFactor <= 0.0) {
-                        zoomFactor = 1;
-                    }
-
-                    // Figure out our actual image dimensions:
-                    int imgWidth = (int) (image.getWidth() * zoomFactor);
-                    int imgHeight = (int) (image.getHeight() * zoomFactor);
-                    int centerX = (width / 2) - (imgWidth / 2);
-                    int centerY = (height / 2) - (imgHeight / 2);
-                    g.drawImage(image, centerX, centerY, imgWidth, imgHeight, null);
-                }
-
-                // Otherwise, scale and scroll:
+                // Otherwise, the image is oversized for scroll-and-pan mode: hand it to the scroller:
                 else {
+                    releaseRenderCache(); // not used in this mode; don't hold onto the memory
                     imageScroller.renderFrame(g);
                 }
             }
@@ -571,11 +598,126 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
         }
 
         private void reset() {
+            releaseRenderCache(); // Issue #129: don't hold onto scaled copies of a dead image
             if (image != null) {
                 image.flush();
                 image = null;
                 sourceFile = null;
             }
+        }
+
+        /**
+         * Issue #129: (re)builds the pre-scaled render cache if the source image, the window
+         * size, or the oversize mode has changed since the last build. Invoked from the render
+         * thread only, so all cache state stays confined to that thread.
+         *
+         * @param source The raw loaded image to scale from.
+         */
+        private void updateRenderCache(BufferedImage source) {
+            boolean isStale = renderCacheImage == null
+                              || renderCacheSource != source
+                              || renderCacheWidth != width
+                              || renderCacheHeight != height
+                              || renderCacheMode != oversizeHandling;
+            if (!isStale) {
+                return;
+            }
+
+            releaseRenderCache();
+            renderCacheSource = source;
+            renderCacheWidth = width;
+            renderCacheHeight = height;
+            renderCacheMode = oversizeHandling;
+
+            int targetWidth;
+            int targetHeight;
+            if (oversizeHandling == OversizeHandling.STRETCH_TO_FIT) {
+                // Stretch the source to fill the window, ignoring its aspect ratio:
+                targetWidth = width;
+                targetHeight = height;
+                renderCacheX = 0;
+                renderCacheY = 0;
+            }
+            else {
+                // Scale to fit, centered. This is the same math the old per-frame code used;
+                // we just compute it once instead of every frame:
+                float zoomFactor;
+                float imgAspect = (float) source.getWidth() / (float) source.getHeight();
+                float myAspect = (float) width / (float) height;
+                if (imgAspect >= 1.0) {
+                    if (myAspect >= imgAspect) {
+                        zoomFactor = (float) height / source.getHeight();
+                    }
+                    else {
+                        zoomFactor = (float) width / source.getWidth();
+                    }
+                }
+                else {
+                    if (myAspect <= imgAspect) {
+                        zoomFactor = (float) width / source.getWidth();
+                    }
+                    else {
+                        zoomFactor = (float) height / source.getHeight();
+                    }
+                }
+
+                if (zoomFactor <= 0.0) {
+                    zoomFactor = 1;
+                }
+
+                targetWidth = (int) (source.getWidth() * zoomFactor);
+                targetHeight = (int) (source.getHeight() * zoomFactor);
+                renderCacheX = (width / 2) - (targetWidth / 2);
+                renderCacheY = (height / 2) - (targetHeight / 2);
+            }
+
+            if (targetWidth <= 0 || targetHeight <= 0) {
+                // Degenerate source aspect ratio: the old code's drawImage() call would have
+                // drawn nothing in this case, so we cache nothing and draw nothing:
+                return;
+            }
+
+            renderCacheImage = scaleImage(source, targetWidth, targetHeight);
+        }
+
+        /**
+         * Issue #129: scales the given source image to the given target size, once. We pay the
+         * resampling cost once per track/size change instead of once per frame, which is also
+         * what makes it affordable to use high-quality interpolation hints here (the same ones
+         * ImageScroller uses internally) rather than Java2D's blocky nearest-neighbour default.
+         *
+         * @param source       The image to scale.
+         * @param targetWidth  Desired width of the result.
+         * @param targetHeight Desired height of the result.
+         * @return A new image containing the scaled source.
+         */
+        private BufferedImage scaleImage(BufferedImage source, int targetWidth, int targetHeight) {
+            // Preserve the source's image type, so that any alpha it carries is composited
+            // exactly as it was when we drew the raw source onto the (black) background.
+            // One exception: TYPE_CUSTOM can't be reconstructed (the BufferedImage constructor
+            // throws IllegalArgumentException for it), so we fall back to ARGB, which carries
+            // any alpha the source had anyway:
+            int sourceType = (source.getType() == BufferedImage.TYPE_CUSTOM)
+                             ? BufferedImage.TYPE_INT_ARGB
+                             : source.getType();
+            BufferedImage scaled = new BufferedImage(targetWidth, targetHeight, sourceType);
+            Graphics2D g = scaled.createGraphics();
+            g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+            g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
+            g.drawImage(source, 0, 0, targetWidth, targetHeight, null);
+            g.dispose();
+            return scaled;
+        }
+
+        /**
+         * Issue #129: releases the pre-scaled render cache, freeing its memory.
+         */
+        private void releaseRenderCache() {
+            if (renderCacheImage != null) {
+                renderCacheImage.flush();
+                renderCacheImage = null;
+            }
+            renderCacheSource = null;
         }
 
         private void asyncImageLoad(File imageFile) {
