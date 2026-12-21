@@ -386,8 +386,13 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
 
         // Issue #129: pre-scaled render cache. The source image used to be resampled to the
         // destination size on every single frame; we now scale it once per track/size/mode
-        // change and blit the result at integer offsets thereafter. These fields are only
-        // touched by the render thread (updateRenderCache() is invoked from renderFrame()):
+        // change and blit the result at integer offsets thereafter. updateRenderCache() and
+        // the blit offsets are render-thread confined, but releaseRenderCache() also runs
+        // from reset(), which the image loader thread (setImageData) and the EDT (initialize/
+        // stop via setTrackInfo) can invoke. Those cross-thread invalidations are
+        // unsynchronized and best-effort: worst case is a harmless double flush and one
+        // wasted rebuild. This matches the pre-existing unsynchronized pattern of the
+        // image field itself, so we're not making anything worse:
         private BufferedImage renderCacheImage;
         private BufferedImage renderCacheSource; // identity of the source the cache was built from
         private int renderCacheWidth;            // window width the cache was built for
@@ -688,8 +693,14 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
          */
         private BufferedImage scaleImage(BufferedImage source, int targetWidth, int targetHeight) {
             // Preserve the source's image type, so that any alpha it carries is composited
-            // exactly as it was when we drew the raw source onto the (black) background:
-            BufferedImage scaled = new BufferedImage(targetWidth, targetHeight, source.getType());
+            // exactly as it was when we drew the raw source onto the (black) background.
+            // One exception: TYPE_CUSTOM can't be reconstructed (the BufferedImage constructor
+            // throws IllegalArgumentException for it), so we fall back to ARGB, which carries
+            // any alpha the source had anyway:
+            int sourceType = (source.getType() == BufferedImage.TYPE_CUSTOM)
+                             ? BufferedImage.TYPE_INT_ARGB
+                             : source.getType();
+            BufferedImage scaled = new BufferedImage(targetWidth, targetHeight, sourceType);
             Graphics2D g = scaled.createGraphics();
             g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
             g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);

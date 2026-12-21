@@ -313,9 +313,11 @@ public class VisualizationThread implements Runnable {
         int overlayDeltaY = rand.nextInt(10) > 5 ? 1 : -1;
         BufferedImage textOverlay = null;
         VisualizationOverlay overlay = VisualizationOverlay.getInstance();
-        // Issue #129: starting at zero forces an immediate first overlay render, and every
+        // Issue #129: offsetting the baseline into the past forces an immediate first overlay
+        // render. A zero baseline can't be trusted to read as "old enough", since nanoTime()
+        // has an unspecified origin and could start below our one-second interval. Every
         // subsequent refresh is measured against actual elapsed time:
-        long lastOverlayRenderNanos = 0;
+        long lastOverlayRenderNanos = System.nanoTime() - OVERLAY_REFRESH_INTERVAL_NANOS;
 
         // Animation loop:
         while (running) {
