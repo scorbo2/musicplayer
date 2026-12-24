@@ -21,9 +21,10 @@ package ca.corbett.musicplayer.ui;
  * but a visualizer that samples from several threads will see inconsistent frames.
  *
  * <h2>Current status</h2>
- * <strong>This interface has no consumers yet.</strong> It lands ahead of the
- * {@code VisualizerContext} contract ticket (design doc §8.2 step 4), where it will finally be
- * wired into the render loop. Until then it exists to be implemented and tested, not used.
+ * Wired into the render loop via {@link VisualizerContext#getAudio()} as of Issue #131: the
+ * playback side ({@link AudioPanel}) supplies position and playback state, and the decode pass
+ * supplies the underlying {@link ca.corbett.musicplayer.audio.SpectrumTimeline}. The standard
+ * implementation is {@link SpectrumAudioAnalysis}.
  *
  * @author scorbo2
  * @since 2026-12-20

@@ -319,11 +319,25 @@ public class VisualizationThread implements Runnable {
         // subsequent refresh is measured against actual elapsed time:
         long lastOverlayRenderNanos = System.nanoTime() - OVERLAY_REFRESH_INTERVAL_NANOS;
 
+        // Issue #131: per-frame timing for the VisualizerContext. The delta baseline starts at
+        // "now" so the first frame of the run reports (approximately) zero elapsed time:
+        long lastFrameStartNanos = System.nanoTime();
+        long frameCount = 0;
+
         // Animation loop:
         while (running) {
             // Issue #129: frame pacing uses a monotonic clock, so wall-clock adjustments
             // (NTP sync, the user changing the system time) can't stretch or compress frames:
             long frameStartTimeNanos = System.nanoTime();
+
+            // Issue #131: this frame's elapsed time, measured off the same monotonic clock the
+            // pacer uses. Note that the baseline advances on every loop iteration, including the
+            // black "please stand by" frames rendered while paused, so a visualizer never sees a
+            // giant catch-up delta after a pause. It can still see one after a true stall (GC
+            // pause, debugger breakpoint), so visualizers that must not jump clamp it:
+            double deltaTimeSeconds = (frameStartTimeNanos - lastFrameStartNanos) / 1_000_000_000.0;
+            lastFrameStartNanos = frameStartTimeNanos;
+            long thisFrameCount = frameCount++;
 
             // MPLAY-55: there's a very intermittent and hard to reproduce NPE here where
             //           the strategy can sometimes be null.
@@ -362,7 +376,25 @@ public class VisualizationThread implements Runnable {
                     g.setColor(Color.BLACK);
                     g.fillRect(0, 0, width, height); // please stand by
                 } else {
-                    effectiveVisualizer.renderFrame(g, snapshot);
+                    // Issue #131: the render loop now hands the visualizer a per-frame context
+                    // carrying everything it might need (audio analysis, waveform view, graphics
+                    // configuration, timing) instead of a bare (Graphics2D, trackInfo) pair.
+                    // The audio/waveform views are pulled from the AudioPanel each frame - two
+                    // cheap volatile reads, no allocation - so a track change is picked up on
+                    // the very next frame:
+                    AudioPanel audioPanel = AudioPanel.getInstance();
+                    VisualizerContext context = new VisualizerContext(
+                        g,
+                        snapshot,
+                        audioPanel.getAudioAnalysis(),
+                        audioPanel.getWaveformAccess(),
+                        g.getDeviceConfiguration(),
+                        frameStartTimeNanos,
+                        deltaTimeSeconds,
+                        thisFrameCount,
+                        width,
+                        height);
+                    effectiveVisualizer.renderFrame(context);
                 }
 
                 // Draw a "paused" symbol in the center if the media player is paused:

@@ -67,6 +67,17 @@ public class AudioPanel extends JPanel implements UIReloadable {
     private volatile long activePlaybackRequestId;
     private volatile long playbackGeneration;
 
+    // Issue #131: the visualizer-facing views of the currently loaded track, published to the
+    // visualization thread via volatile references (same pattern as publishedTrackInfo / Issue
+    // #107). Both are replaced whenever the track changes. Note that they are two separate volatile
+    // writes rather than one atomic pair, so a render frame can occasionally observe the new
+    // analysis alongside the old waveform (or vice versa) for a single frame. That is harmless: the
+    // writer is confined to the EDT, the window between the two writes is tiny, and the very next
+    // frame picks up the correct pair. The initial instances are deliberately neutral (no timeline /
+    // no peaks), so the getters are never null even before the first track is loaded:
+    private volatile SpectrumAudioAnalysis audioAnalysis = new SpectrumAudioAnalysis(null);
+    private volatile WaveformPeaksAccess waveformAccess = new WaveformPeaksAccess(null);
+
     private float markPosition;
 
     private final ImagePanel imagePanel;
@@ -271,6 +282,10 @@ public class AudioPanel extends JPanel implements UIReloadable {
 
         // If the new data is null, switch on the idle animation:
         if (data == null) {
+            // Issue #131: drop the visualizer-facing views too, so a visualizer can never see
+            // the unloaded track's waveform lingering behind the idle animation:
+            audioAnalysis = new SpectrumAudioAnalysis(null);
+            waveformAccess = new WaveformPeaksAccess(null);
             AudioPanelIdleAnimation.getInstance().go();
             return;
         }
@@ -278,6 +293,14 @@ public class AudioPanel extends JPanel implements UIReloadable {
         AudioPanelIdleAnimation.getInstance().stop();
         waveformImage = data.getWaveformImage();
         audioData = data;
+
+        // Issue #131: publish fresh visualizer-facing views of the new track. The analysis starts
+        // in the STOPPED state, which reads as neutral/unavailable until playback begins - exactly
+        // the "not available yet" behavior design doc §3.7 calls for, since the decode pass that
+        // populates the timeline has only just been scheduled:
+        audioAnalysis = new SpectrumAudioAnalysis(data.getSpectrumTimeline());
+        waveformAccess = new WaveformPeaksAccess(data.getWaveformPeaks());
+
         markPosition = 0f;
         playbackPosition = 0f;
         redrawWaveform();
@@ -398,6 +421,10 @@ public class AudioPanel extends JPanel implements UIReloadable {
             playbackThread.stop();
             markPosition = millisToPosition(playbackThread.getCurrentOffset(), durationMillis);
             playbackThread = null;
+            // Issue #131: freeze the spectrum where it was. setPlaybackState commits the position
+            // as of this instant, so a visualizer keeps rendering the last known frame instead of
+            // snapping back to the previous 250 ms tick:
+            audioAnalysis.setPlaybackState(PlaybackState.PAUSED);
             redrawWaveform();
         }
     }
@@ -415,6 +442,9 @@ public class AudioPanel extends JPanel implements UIReloadable {
         panelState = PanelState.IDLE;
         playbackGeneration++;
         activePlaybackRequestId = 0L;
+        // Issue #131: stopped playback is deliberately "unavailable" to visualizers - all reads
+        // report neutral zeros until the next play commits a position again:
+        audioAnalysis.setPlaybackState(PlaybackState.STOPPED);
         if (playbackThread != null) {
             playbackThread.stop();
             playbackThread = null;
@@ -445,6 +475,23 @@ public class AudioPanel extends JPanel implements UIReloadable {
         return panelState;
     }
 
+    /**
+     * Issue #131: returns the visualizer-facing audio analysis for the currently loaded track.
+     * Never null: before the first track is loaded (and between a stop and the next play) it is a
+     * neutral instance that reports unavailability and returns zeros, per the
+     * {@link AudioAnalysis} contract.
+     */
+    public AudioAnalysis getAudioAnalysis() {
+        return audioAnalysis;
+    }
+
+    /**
+     * Issue #131: returns the visualizer-facing waveform view for the currently loaded track.
+     * Never null, with the same neutral-when-empty semantics as {@link #getAudioAnalysis()}.
+     */
+    public WaveformAccess getWaveformAccess() {
+        return waveformAccess;
+    }
 
     /**
      * Returns the pixel dimensions of the current audio waveform image, if there is one, or
@@ -733,17 +780,34 @@ public class AudioPanel extends JPanel implements UIReloadable {
             panelState = PanelState.PLAYING;
             long generation = ++playbackGeneration;
             activePlaybackRequestId = requestId;
+
+            // Issue #131: move the visualizer-facing analysis into PLAYING and seed it with the
+            // start offset, so the spectrum is position-correct from the very first frame - even
+            // when resuming from a mark position or seeking, neither of which waits for the first
+            // 250 ms progress tick. Doing this before AudioUtil.play() also means the playback
+            // listener's first updateProgress() can never land on a STOPPED analysis:
+            audioAnalysis.updatePosition(startOffset);
+            audioAnalysis.setPlaybackState(PlaybackState.PLAYING);
+
             playbackThread = AudioUtil.play(audioData, startOffset, createPlaybackListener(requestId, generation));
             fireStateChangedEvent();
         } catch (IOException | LineUnavailableException exc) {
             getMessageUtil().error("Playback error", "Problem playing audio: " + exc.getMessage(), exc);
             playbackThread = null;
             panelState = PanelState.IDLE;
+            audioAnalysis.setPlaybackState(PlaybackState.STOPPED);
             fireStateChangedEvent();
         }
     }
 
     private PlaybackListener createPlaybackListener(long requestId, long generation) {
+        // Issue #131: capture the analysis belonging to this playback. The listener is created
+        // from internalPlay(), immediately after setAudioDataInternal() has published the views
+        // for this track, and the requestId/generation guard below already dies on any track
+        // change - capturing the reference here just makes the pairing explicit and immune to a
+        // replacement racing in between the guard check and the position update:
+        final SpectrumAudioAnalysis analysisForThisPlayback = audioAnalysis;
+
         return new PlaybackListener() {
             @Override
             public void started() {
@@ -764,6 +828,14 @@ public class AudioPanel extends JPanel implements UIReloadable {
                 if (!isCurrentPlayback(requestId, generation) || audioData == null) {
                     return false;
                 }
+
+                // Issue #131: feed the millisecond position straight into the visualizer-facing
+                // analysis. This is the value that used to be truncated to whole seconds for the
+                // track info snapshot (design doc §2.4: far too coarse for audio reactivity);
+                // the analysis keeps the full precision and interpolates between ticks itself.
+                // Thread-safe by construction (synchronized mutator, immutable snapshot publish),
+                // and the render thread is the only reader:
+                analysisForThisPlayback.updatePosition(curMillis);
 
                 long safeTotal = totalMillis > 0 ? totalMillis : getDurationMillis();
                 float pos = millisToPosition(curMillis, safeTotal);
