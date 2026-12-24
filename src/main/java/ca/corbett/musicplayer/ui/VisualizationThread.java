@@ -15,7 +15,6 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
-import java.util.Random;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -323,12 +322,10 @@ public class VisualizationThread implements Runnable {
             }
         }
 
-        // we want to re-render the text overlay every 1s or so (if it's enabled):
-        Random rand = new Random();
-        int overlayX = rand.nextInt(width);
-        int overlayY = rand.nextInt(height);
-        int overlayDeltaX = rand.nextInt(10) > 5 ? 1 : -1;
-        int overlayDeltaY = rand.nextInt(10) > 5 ? 1 : -1;
+        // we want to re-render the text overlay every 1s or so (if it's enabled).
+        // Issue #136 follow-up: the bouncing position/direction state now lives in
+        // BouncingTextOverlay, which keeps the physics testable without a window:
+        BouncingTextOverlay bouncingOverlay = BouncingTextOverlay.randomWithin(width, height);
         BufferedImage textOverlay = null;
         VisualizationOverlay overlay = VisualizationOverlay.getInstance();
         // Issue #129: offsetting the baseline into the past forces an immediate first overlay
@@ -444,24 +441,8 @@ public class VisualizationThread implements Runnable {
                         if (effectiveVisualizer.reserveBottomGutter()) {
                             overlayBottom = textBoxY;
                         }
-                        overlayX += overlayDeltaX;
-                        if (overlayX > (width - textOverlay.getWidth())) {
-                            overlayX = width - textOverlay.getWidth();
-                            overlayDeltaX = -overlayDeltaX;
-                        }
-                        if (overlayX < 0) {
-                            overlayX = 0;
-                            overlayDeltaX = -overlayDeltaX;
-                        }
-                        overlayY += overlayDeltaY;
-                        if (overlayY > (overlayBottom - textOverlay.getHeight())) {
-                            overlayY = overlayBottom - textOverlay.getHeight();
-                            overlayDeltaY = -overlayDeltaY;
-                        }
-                        if (overlayY < 0) {
-                            overlayY = 0;
-                            overlayDeltaY = -overlayDeltaY;
-                        }
+                        bouncingOverlay.advanceAndBounce(width, overlayBottom,
+                                                         textOverlay.getWidth(), textOverlay.getHeight());
 
                         // Display transparently if needed:
                         // Issue #136: cache the composite against the last-seen opacity rather than
@@ -475,7 +456,7 @@ public class VisualizationThread implements Runnable {
                         }
                         g.setComposite(overlayComposite);
 
-                        g.drawImage(textOverlay, overlayX, overlayY, null);
+                        g.drawImage(textOverlay, bouncingOverlay.getX(), bouncingOverlay.getY(), null);
                     }
                 }
 
