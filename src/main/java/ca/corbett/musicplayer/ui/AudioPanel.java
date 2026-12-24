@@ -69,10 +69,12 @@ public class AudioPanel extends JPanel implements UIReloadable {
 
     // Issue #131: the visualizer-facing views of the currently loaded track, published to the
     // visualization thread via volatile references (same pattern as publishedTrackInfo / Issue
-    // #107). Both are replaced as a pair whenever the track changes, so a render frame can never
-    // mix the audio analysis of one track with the waveform of another. The initial instances are
-    // deliberately neutral (no timeline / no peaks), so the getters are never null even before the
-    // first track is loaded:
+    // #107). Both are replaced whenever the track changes. Note that they are two separate volatile
+    // writes rather than one atomic pair, so a render frame can occasionally observe the new
+    // analysis alongside the old waveform (or vice versa) for a single frame. That is harmless: the
+    // writer is confined to the EDT, the window between the two writes is tiny, and the very next
+    // frame picks up the correct pair. The initial instances are deliberately neutral (no timeline /
+    // no peaks), so the getters are never null even before the first track is loaded:
     private volatile SpectrumAudioAnalysis audioAnalysis = new SpectrumAudioAnalysis(null);
     private volatile WaveformPeaksAccess waveformAccess = new WaveformPeaksAccess(null);
 
