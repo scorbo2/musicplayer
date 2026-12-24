@@ -14,6 +14,7 @@ import ca.corbett.musicplayer.AppConfig;
 import ca.corbett.musicplayer.Version;
 import ca.corbett.musicplayer.actions.ReloadUIAction;
 import ca.corbett.musicplayer.extensions.MusicPlayerExtension;
+import ca.corbett.musicplayer.ui.AudioAnalysis;
 import ca.corbett.musicplayer.ui.UIReloadable;
 import ca.corbett.musicplayer.ui.VisualizationManager;
 import ca.corbett.musicplayer.ui.VisualizationTrackInfo;
@@ -26,6 +27,7 @@ import java.awt.image.BufferedImage;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.logging.Logger;
@@ -42,6 +44,7 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
 
     private final RollingWaveVisualizer rollingWaves;
     private final AlbumArtVisualizer albumArtVisualizer;
+    private final SpectrumBarsVisualizer spectrumBars;
 
     public ExtraVisualizers() {
         info = new AppExtensionInfo.Builder("Extra visualizers")
@@ -57,6 +60,7 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
 
         rollingWaves = new RollingWaveVisualizer();
         albumArtVisualizer = new AlbumArtVisualizer();
+        spectrumBars = new SpectrumBarsVisualizer();
     }
 
     @Override
@@ -73,12 +77,14 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
         List<AbstractProperty> props = new ArrayList<>();
         props.addAll(rollingWaves.getProperties());
         props.addAll(albumArtVisualizer.getProperties());
+        props.addAll(spectrumBars.getProperties());
         return props;
     }
 
     @Override
     public void reloadUI() {
         albumArtVisualizer.reloadUI();
+        spectrumBars.reloadUI();
     }
 
     @Override
@@ -97,6 +103,7 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
 
         visualizers.add(rollingWaves);
         visualizers.add(albumArtVisualizer);
+        visualizers.add(spectrumBars);
 
         return visualizers;
     }
@@ -807,6 +814,316 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
             // Otherwise, strip off the last extension and add the new one:
             String newName = basename.substring(0, basename.lastIndexOf("."));
             return newName + "." + newExtension;
+        }
+    }
+
+    /**
+     * The reference audio-reactive visualizer for MusicPlayer 5.0 (Issue #132).
+     * <p>
+     * A classic graphic equalizer: one vertical bar per frequency band (32 bars with the standard
+     * analysis - see {@code SpectrumAnalyzer.DEFAULT_BAND_COUNT} - but the bar count adapts to
+     * whatever {@link AudioAnalysis#getBandCount()} reports), centered on the horizontal mid-line
+     * of the screen and mirrored above and below it.
+     * </p>
+     * <p>
+     * This visualizer exists as much for developers as for users. It is the canonical, in-repo
+     * example of the 5.0 audio-reactive contract ({@link VisualizerContext} + {@link AudioAnalysis})
+     * and the worked example behind the "Audio-reactive visualizers" section of
+     * {@code docs/developer_exercise3.md}. If you are writing your own audio-reactive visualizer,
+     * copy from this class.
+     * </p>
+     *
+     * <h2>Patterns demonstrated</h2>
+     * <ul>
+     * <li>Overriding {@link VisualizationManager.Visualizer#renderFrame(VisualizerContext)} - the
+     * 5.0 render entry point - instead of the deprecated legacy two-argument method.</li>
+     * <li>Pulling the spectrum via {@link AudioAnalysis#getSpectrum(float[])} into a caller-owned,
+     * pre-allocated array, so the per-frame read path is allocation-free (design doc §4.2).</li>
+     * <li>Branching on {@link AudioAnalysis#isAvailable()} and rendering a defined standby frame
+     * when no analysis is ready, instead of black-screening (design doc §3.7).</li>
+     * <li>Frame-rate-independent motion: the bar decay envelope is driven by
+     * {@link VisualizerContext#getDeltaTimeSeconds()}, not by per-frame increments (design doc
+     * §4.5).</li>
+     * <li>Deliberately cheap rendering: a black fill plus N axis-aligned {@code fillRect} calls per
+     * frame - no gradients, no antialiasing hints, no offscreen buffers. Simple fills are the
+     * cheapest thing Java2D does (design doc §2.2), and keeping the frame cost this low is what
+     * makes the reactive behavior the obvious thing on screen.</li>
+     * <li>User-configurable appearance via a {@link ColorProperty} published through
+     * {@link ExtraVisualizers#createConfigProperties()}, re-read live on UI reload.</li>
+     * </ul>
+     *
+     * @author scorbo2
+     * @since 2026-12-23
+     */
+    public static class SpectrumBarsVisualizer extends VisualizationManager.Visualizer implements UIReloadable {
+
+        public static final String NAME = "Spectrum bars";
+        private static final Logger logger = Logger.getLogger(SpectrumBarsVisualizer.class.getName());
+
+        private static final String BAR_COLOR_PROP = "Visualizers.Spectrum Bars.barColor";
+        private static final String LABEL_PROP = "Visualizers.Spectrum Bars.label";
+
+        /**
+         * Bar color used until (or unless) a configured value can be read. Serves as the field
+         * initializer, the fallback when the properties infrastructure isn't reachable (e.g. a bare
+         * unit-test context with no {@link AppConfig}), and the default registered with the
+         * {@link ColorProperty} itself.
+         */
+        private static final Color DEFAULT_BAR_COLOR = Color.GREEN;
+
+        /**
+         * A full-scale bar reaches this fraction of the available half-height (the distance from
+         * the center line to the top or bottom of the screen). The remaining margin keeps
+         * full-energy bars from touching the screen edges, which reads as clipping rather than
+         * as a design choice.
+         */
+        private static final float MAX_HEIGHT_RATIO = 0.9f;
+
+        /**
+         * Each bar occupies this percentage of its horizontal slot; the remainder is the gap
+         * between bars. A percentage (rather than a fixed pixel gap) keeps the proportions right
+         * at any resolution or bar count.
+         */
+        private static final int BAR_WIDTH_PERCENT = 80;
+
+        /**
+         * Bars never fall below this fraction of full scale, so the display always shows the
+         * shape of the equalizer - even in silence, with no analysis data, or with playback
+         * stopped. This is the "defined silent frame" half of the graceful-degradation contract
+         * (design doc §3.7): the visualizer renders <em>something</em> at all times.
+         */
+        private static final float IDLE_LEVEL = 0.03f;
+
+        /**
+         * Release rate of the decay envelope: the fraction of full-scale energy a bar sheds per
+         * second once its peak has passed. 1.5 means a full-scale bar takes about 0.67 seconds to
+         * fall to silence. Tuning knob - higher feels snappier, lower feels more fluid.
+         */
+        private static final float DECAY_PER_SECOND = 1.5f;
+
+        /**
+         * Clamp on the per-frame delta, so a long stall (GC pause, debugger breakpoint, window
+         * occlusion) can't produce a huge catch-up jump when rendering resumes. Same pattern -
+         * different threshold - as {@code RollingWaveVisualizer}.
+         */
+        private static final double MAX_DELTA_SECONDS = 0.1;
+
+        private Color barColor = DEFAULT_BAR_COLOR;
+
+        /**
+         * Scratch arrays, sized to the current band count and reused every frame. They are
+         * render-thread confined (the visualization thread is the only caller of renderFrame), and
+         * they are (re)allocated only when the band count changes - never per frame.
+         */
+        private float[] spectrumBuffer;
+        private float[] displayLevels;
+
+        public SpectrumBarsVisualizer() {
+            super(NAME);
+        }
+
+        public List<AbstractProperty> getProperties() {
+            List<AbstractProperty> props = new ArrayList<>();
+            props.add(LabelProperty.createLabel(LABEL_PROP,
+                    "<html>The " + NAME + " visualizer is a classic graphic equalizer:<br>" +
+                            "one bar per frequency band, mirrored above and below the center line<br>" +
+                            "of the screen, driven live by the current track's spectrum analysis.</html>"));
+            props.add(new ColorProperty(BAR_COLOR_PROP, "Bar color:", ColorSelectionType.SOLID)
+                          .setSolidColor(DEFAULT_BAR_COLOR));
+            return props;
+        }
+
+        /**
+         * Note that the width/height parameters are deliberately ignored. New-style visualizers
+         * take their dimensions from the per-frame {@link VisualizerContext} instead (as
+         * {@code StandardVisualizer} does), which stays correct across window resizes and moves to
+         * a different-resolution monitor. The only thing this visualizer needs at initialize time
+         * is its configured appearance.
+         */
+        @Override
+        public void initialize(int width, int height) {
+            barColor = loadBarColorFromConfig();
+        }
+
+        /**
+         * Re-reads the configured bar color, so a change made in application settings takes effect
+         * on the next UI reload without requiring the visualizer to be swapped out. Invoked on the
+         * EDT (via ReloadUIAction) while the render thread may be reading {@code barColor}: that's
+         * a benign race - it's a single reference assignment, and the worst case is one frame drawn
+         * in the old color - which is the same best-effort pattern {@code AlbumArtVisualizer} uses
+         * for its own settings.
+         */
+        @Override
+        public void reloadUI() {
+            barColor = loadBarColorFromConfig();
+        }
+
+        /**
+         * Renders one frame of the equalizer.
+         * <p>
+         * This is the heart of the reference implementation, and it is deliberately short. The
+         * full per-frame story is: clear the background, pull the current spectrum into our own
+         * array, run the decay envelope, draw the bars. Everything expensive was decided once,
+         * elsewhere (see the class comment).
+         * </p>
+         */
+        @Override
+        public void renderFrame(VisualizerContext context) {
+            Graphics2D g = context.getGraphics();
+            int width = context.getWidth();
+            int height = context.getHeight();
+
+            // Black background: the classic equalizer look. It's also the right technical choice -
+            // Java2D has no additive blend mode, but bright colors over black read as additive to
+            // the eye anyway (design doc §4.10).
+            g.setColor(Color.BLACK);
+            g.fillRect(0, 0, width, height);
+
+            AudioAnalysis audio = context.getAudio();
+            int bandCount = audio.getBandCount();
+            if (bandCount < 1) {
+                // The contract guarantees >= 1, so this is purely defensive: a defined do-nothing
+                // frame (black background already painted) rather than a division-by-zero deeper
+                // in the geometry math.
+                return;
+            }
+            ensureScratchBuffers(bandCount);
+
+            // THE audio-reactive branch (design doc §3.7). When real analysis data exists, pull it
+            // into our pre-allocated array - that single call is the entire "input" side of this
+            // visualizer. When it doesn't (decode pass still running, playback stopped, no track),
+            // zero the buffer explicitly: the envelope below then releases every bar toward its
+            // idle level, which is the defined standby frame. (Without the explicit zeroing, a
+            // track that stops mid-song would leave the last frame's spectrum sitting in the
+            // buffer, and the bars would freeze at those stale values forever.)
+            if (audio.isAvailable()) {
+                audio.getSpectrum(spectrumBuffer);
+            }
+            else {
+                Arrays.fill(spectrumBuffer, 0f);
+            }
+
+            updateDisplayLevels(context.getDeltaTimeSeconds());
+            drawBars(g, width, height, bandCount);
+        }
+
+        @Override
+        public void stop() {
+            // Release the scratch arrays. renderFrame() re-allocates them via
+            // ensureScratchBuffers() if the visualizer is ever started again, so stop() stays a
+            // pure cleanup step with no hidden re-initialization obligations.
+            spectrumBuffer = null;
+            displayLevels = null;
+        }
+
+        /**
+         * (Re)sizes the scratch arrays if the band count has changed since last time. The band
+         * count is stable for the lifetime of one analysis, but can legitimately differ between
+         * tracks, so it is re-checked every frame. The check is a length comparison - essentially
+         * free - and allocation only happens on an actual change, which keeps the per-frame path
+         * allocation-free (design doc §4.2).
+         *
+         * @param bandCount The band count reported by {@link AudioAnalysis#getBandCount()}.
+         */
+        private void ensureScratchBuffers(int bandCount) {
+            if (spectrumBuffer == null || spectrumBuffer.length != bandCount) {
+                spectrumBuffer = new float[bandCount];
+                displayLevels = new float[bandCount];
+            }
+        }
+
+        /**
+         * Advances the fast-attack / slow-release envelope that sits between the raw spectrum and
+         * the drawn bars. Raw per-frame spectrum data is jittery; this envelope is what makes the
+         * display read as a musical instrument rather than a flickering barcode: bars snap up
+         * instantly on transients (attack), then fall at a fixed, frame-rate-independent rate
+         * (release).
+         * <p>
+         * The release rate is multiplied by the context's delta time rather than applied per
+         * frame, which is what makes the decay look identical at 20 fps and 60 fps (design doc
+         * §4.5). The delta is clamped so a long stall can't produce a huge one-frame drop.
+         * </p>
+         *
+         * @param rawDeltaSeconds Seconds elapsed since the previous frame, as supplied by
+         *                        {@link VisualizerContext#getDeltaTimeSeconds()}.
+         */
+        private void updateDisplayLevels(double rawDeltaSeconds) {
+            double deltaSeconds = Math.min(Math.max(rawDeltaSeconds, 0.0), MAX_DELTA_SECONDS);
+            float decayAmount = (float) (DECAY_PER_SECOND * deltaSeconds);
+
+            for (int band = 0; band < displayLevels.length; band++) {
+                float target = spectrumBuffer[band];
+                if (target >= displayLevels[band]) {
+                    // Attack: a rising band is tracked instantly, so transients read as sharp.
+                    displayLevels[band] = target;
+                }
+                else {
+                    // Release: fall at a fixed rate per second, but never below the current target
+                    // (a band whose energy is still rising must not be dragged down by the release).
+                    displayLevels[band] = Math.max(target, displayLevels[band] - decayAmount);
+                }
+            }
+        }
+
+        /**
+         * Draws the bars: one centered, mirrored rectangle per band. Each bar is a vertical rect
+         * straddling the horizontal center line, with its half-height proportional to the band's
+         * displayed energy - so the whole display is symmetric about that line, the way a classic
+         * centered equalizer is.
+         *
+         * @param g         The frame's graphics. Never disposed here: the render loop owns it.
+         * @param width     Width of the render surface, in pixels.
+         * @param height    Height of the render surface, in pixels.
+         * @param bandCount Number of bands (and therefore bars) to draw.
+         */
+        private void drawBars(Graphics2D g, int width, int height, int bandCount) {
+            int centerY = height / 2;
+            float maxHalfHeight = centerY * MAX_HEIGHT_RATIO;
+
+            // Geometry: divide the width into one slot per band, and use most of each slot for the
+            // bar itself. Note that no rendering hints are set: axis-aligned fillRect is the
+            // cheapest thing Java2D does, and antialiasing would only add cost here.
+            int slotWidth = width / bandCount;
+            int barWidth = Math.max(1, (slotWidth * BAR_WIDTH_PERCENT) / 100);
+
+            g.setColor(barColor);
+            for (int band = 0; band < bandCount; band++) {
+                // The idle floor guarantees a visible stub even in total silence (design doc §3.7);
+                // the 1px minimum floor guarantees the stub survives tiny render surfaces.
+                float level = Math.max(displayLevels[band], IDLE_LEVEL);
+                float halfHeight = Math.max(1.0f, level * maxHalfHeight);
+
+                int x = (band * slotWidth) + ((slotWidth - barWidth) / 2);
+                int top = (int) Math.round(centerY - halfHeight);
+                int bottom = (int) Math.round(centerY + halfHeight);
+                g.fillRect(x, top, barWidth, bottom - top);
+            }
+        }
+
+        /**
+         * Reads the configured bar color, falling back to {@link #DEFAULT_BAR_COLOR} if the
+         * property is missing, the wrong type, or the whole properties infrastructure is
+         * unreachable (which is the normal state in a bare unit-test context, where no
+         * {@link AppConfig} has been built). A visualizer should degrade, not detonate, over a
+         * cosmetic setting.
+         *
+         * @return The configured bar color, or the default.
+         */
+        private Color loadBarColorFromConfig() {
+            try {
+                AbstractProperty prop = AppConfig.getInstance().getPropertiesManager().getProperty(BAR_COLOR_PROP);
+                if (prop instanceof ColorProperty colorProperty) {
+                    return colorProperty.getSolidColor();
+                }
+                logger.warning("SpectrumBarsVisualizer: expected a ColorProperty for '" + BAR_COLOR_PROP
+                               + "' but found " + (prop == null ? "nothing" : prop.getClass().getName())
+                               + "; using the default bar color.");
+            }
+            catch (RuntimeException re) {
+                logger.warning("SpectrumBarsVisualizer: unable to read bar color from config ("
+                               + re.getMessage() + "); using the default bar color.");
+            }
+            return DEFAULT_BAR_COLOR;
         }
     }
 }
