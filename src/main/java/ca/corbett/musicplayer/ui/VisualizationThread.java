@@ -36,6 +36,15 @@ public class VisualizationThread implements Runnable {
      */
     private static final long OVERLAY_REFRESH_INTERVAL_NANOS = 1_000_000_000L;
 
+    /**
+     * Issue #136: the "please stand by" pause symbol always uses this fixed 75% opacity.
+     * AlphaComposite is immutable and thread-safe, so one shared instance serves every frame
+     * instead of re-creating it (and re-looking it up in the JDK's internal composite cache)
+     * on every paused frame.
+     */
+    private static final AlphaComposite PAUSED_COMPOSITE =
+            AlphaComposite.getInstance(AlphaComposite.SRC_OVER, 0.75f);
+
     public enum AnimationSpeed {
         LOW("Low", 90),
         MEDIUM("Medium", 45),
@@ -96,6 +105,14 @@ public class VisualizationThread implements Runnable {
     private int height;
     private boolean textOverlayEnabled;
     private boolean hasWarnedOnFrameException;
+    private boolean hasWarnedOnContentsLost;
+
+    // Issue #136: cache of the text overlay's Composite, rebuilt only when the configured opacity
+    // actually changes (opacity is config-driven and only moves on a settings reload). These are
+    // render-thread confined: only run() reads or writes them, so no synchronization is needed.
+    // The opacity sentinel starts at -1 (an impossible opacity) to force a first-frame build:
+    private AlphaComposite overlayComposite;
+    private float overlayCompositeOpacity = -1f;
     private JFrame visFrame;
     private volatile boolean isRenderingPaused;
     private boolean isFileTriggerActive;
@@ -254,6 +271,7 @@ public class VisualizationThread implements Runnable {
     public void run() {
         running = true;
         hasWarnedOnFrameException = false;
+        hasWarnedOnContentsLost = false;
 
         // Get a handle on the buffer strategy (created by VisualizationWindow):
         BufferStrategy strategy = visFrame.getBufferStrategy();
@@ -400,7 +418,7 @@ public class VisualizationThread implements Runnable {
                 // Draw a "paused" symbol in the center if the media player is paused:
                 if (AudioPanel.getInstance().getPanelState() == AudioPanel.PanelState.PAUSED) {
                     Composite oldComposite = g.getComposite();
-                    g.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, 0.75f));
+                    g.setComposite(PAUSED_COMPOSITE); // Issue #136: shared constant, no per-frame allocation
                     g.setColor(Color.LIGHT_GRAY);
                     int centerX = (int) (width / 2d);
                     int centerY = (int) (height / 2d);
@@ -446,7 +464,16 @@ public class VisualizationThread implements Runnable {
                         }
 
                         // Display transparently if needed:
-                        g.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, overlay.getOpacity()));
+                        // Issue #136: cache the composite against the last-seen opacity rather than
+                        // building a fresh AlphaComposite every frame. Float equality is safe here:
+                        // the value comes straight from config and is either unchanged or replaced
+                        // wholesale on a settings reload, so there is no partial-update tearing.
+                        float overlayOpacity = overlay.getOpacity();
+                        if (overlayOpacity != overlayCompositeOpacity) {
+                            overlayComposite = AlphaComposite.getInstance(AlphaComposite.SRC_OVER, overlayOpacity);
+                            overlayCompositeOpacity = overlayOpacity;
+                        }
+                        g.setComposite(overlayComposite);
 
                         g.drawImage(textOverlay, overlayX, overlayY, null);
                     }
@@ -458,7 +485,14 @@ public class VisualizationThread implements Runnable {
                 // the next iteration re-renders the full frame from scratch and presents that:
                 if (strategy.contentsLost()) {
                     presentFrame = false;
-                    logger.warning("Buffer strategy contents lost; skipping presentation of this frame.");
+                    // Issue #136: a persistently lost buffer would otherwise log once per frame
+                    // (up to 40 warnings/sec at HIGH pacing), so warn only once per visualization,
+                    // mirroring how hasWarnedOnFrameException limits the frame-exception log:
+                    if (!hasWarnedOnContentsLost) {
+                        hasWarnedOnContentsLost = true;
+                        logger.warning("Buffer strategy contents lost; skipping presentation of this frame"
+                            + " (this is only shown ONCE per visualization).");
+                    }
                 }
             }
             catch (RuntimeException e) {
