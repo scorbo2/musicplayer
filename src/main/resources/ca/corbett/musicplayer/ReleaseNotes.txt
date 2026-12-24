@@ -3,6 +3,7 @@ https://github.com/scorbo2/musicplayer
 Author: Steve Corbett
 
 Version 5.0 [TODO - release date] - Major visualizer release!
+  #135 - Fix album art visualizer crash on extreme-aspect images
   #132 - add reference audio-reactive visualizer
   #131 - VisualizerContext and live AudioAnalysis wiring
   #130 - New audio data layer: SpectrumTimeline and AudioAnalysis

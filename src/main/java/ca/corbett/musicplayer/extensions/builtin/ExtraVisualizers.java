@@ -367,6 +367,17 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
         private static final String BOUNCE_ZONE_PROP = "Visualizers.Album Art.bounceZone";
         private static final String BOUNCE_EASING_STRENGTH_PROP = "Visualizers.Album Art.easingStrength";
 
+        /**
+         * Issue #135: the widest/tallest any single axis of the scroller's fitted image is
+         * allowed to become. ImageScroller pins one axis of the source to the display dimension
+         * and lets the other axis follow the source's aspect ratio, with no bounds of its own,
+         * so this cap is what stops extreme aspect ratios (a 1x2000 sliver, a 2000x1 strip)
+         * from driving multi-gigabyte allocations. 16384px is far beyond any legitimate album
+         * art or panorama, while keeping the worst-case allocation (cap x display dimension x
+         * 4 bytes) survivable even on 4K+ displays.
+         */
+        private static final int MAX_SCROLLER_FIT_DIMENSION = 16384;
+
         public enum OversizeHandling {
             SCALE_TO_FIT("Scale to fit screen"),
             STRETCH_TO_FIT("Stretch to fit screen"),
@@ -390,6 +401,10 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
         private OversizeHandling oversizeHandling;
         BufferedImage image;
         private ImageScroller imageScroller;
+        // Issue #135: this flag's entire lifecycle belongs to asyncImageLoad()/loadAndPublish():
+        // it is set when the loader thread starts and cleared in that thread's finally block,
+        // unconditionally. Never clear it anywhere else - a flag stuck at true permanently
+        // wedges the visualizer (see loadAndPublish() for the full story).
         private volatile boolean isLoadInProgress;
 
         // Issue #129: pre-scaled render cache. The source image used to be resampled to the
@@ -517,12 +532,18 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
         /**
          * Invoked internally by our image loading thread, so we don't block the rendering
          * thread when loading track or album images.
+         * <p>
+         * Issue #135: note that this method does <b>not</b> clear {@link #isLoadInProgress}.
+         * That used to happen on the third line of this method, which meant any throwable
+         * escaping the loader thread before this point (or anywhere inside it) left the flag
+         * stuck at true forever. The flag's lifecycle now belongs entirely to
+         * {@link #loadAndPublish(File)}, whose finally block guarantees it is cleared.
+         * </p>
          *
          * @param image The loaded image.
          */
         private void setImageData(BufferedImage image) {
             reset();
-            this.isLoadInProgress = false;
             this.image = image;
             imageScroller.setImage(image);
         }
@@ -730,30 +751,157 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
             renderCacheSource = null;
         }
 
+        /**
+         * Issue #135: kicks off the asynchronous image loader for the given file.
+         * <p>
+         * The loader thread is named ("AlbumArt image loader") so that if anything ever does
+         * escape it, the resulting log entry says what died instead of an anonymous
+         * "Thread-0". The {@code isLoadInProgress} flag is set here and cleared exclusively
+         * in {@link #loadAndPublish(File)}'s finally block.
+         * </p>
+         *
+         * @param imageFile The image file to load, or null if there is nothing to load.
+         */
         private void asyncImageLoad(File imageFile) {
             isLoadInProgress = true;
-            final AlbumArtVisualizer thisVisualizer = this;
-            new Thread(new Runnable() {
-                @Override
-                public void run() {
-                    // We default to a very small image. This seems goofy, but setting this
-                    // is preferable to "null" in the case that something goes wrong, because
-                    // otherwise we'd end up calling this over and over every time renderFrame()
-                    // is invoked, in the case of an image that can't be loaded. So, default
-                    // to a very small image, and we'll add some logic in the render loop to
-                    // just ignore such small images. That way we only hit this code once.
-                    BufferedImage image = new BufferedImage(2, 2, BufferedImage.TYPE_INT_ARGB);
-                    try {
-                        if (imageFile != null) {
-                            logger.info("Loading track image: " + imageFile.getAbsolutePath());
-                            image = ImageUtil.loadImage(imageFile);
-                        }
-                    } catch (IOException ioe) {
-                        logger.severe("Unable to load track image: " + ioe.getMessage());
-                    }
-                    thisVisualizer.setImageData(image);
+            Thread loaderThread = new Thread(() -> loadAndPublish(imageFile), "AlbumArt image loader");
+            loaderThread.start();
+        }
+
+        /**
+         * Issue #135: the entire body of the image loader thread. Two guarantees live here:
+         * <ol>
+         * <li>{@link #loadImageWithFallback(File)} never throws for any Exception-family
+         * failure - corrupt files, unchecked decoder exceptions, and out-of-bounds aspect
+         * ratios all degrade to the tiny placeholder image - so the only thing that can
+         * still fail below is the handoff to the {@link ImageScroller} itself.</li>
+         * <li>The finally block clears {@code isLoadInProgress} unconditionally, even if the
+         * JVM throws an {@link Error} (e.g. OOM while allocating a legitimately enormous
+         * image). That flag used to be cleared only inside {@link #setImageData(BufferedImage)},
+         * the last statement of the loader, so any throwable escaping before that point left
+         * it stuck at true forever: renderFrame()'s retry gate
+         * ({@code !isLoadInProgress && sourceFile != null}) would never fire again, and
+         * nothing short of an application restart could revive the visualizer.</li>
+         * </ol>
+         *
+         * @param imageFile The image file to load. May be null.
+         */
+        private void loadAndPublish(File imageFile) {
+            try {
+                setImageData(loadImageWithFallback(imageFile));
+            }
+            finally {
+                isLoadInProgress = false;
+            }
+        }
+
+        /**
+         * Issue #135: loads the given image file, falling back to the tiny placeholder image
+         * if anything at all goes wrong. Every failure path logs a WARNING naming the
+         * offending file.
+         * <p>
+         * We catch {@link IOException} as well as {@link RuntimeException}: the declared
+         * {@code throws IOException} on {@link ImageUtil#loadImage(File)} is a lie of
+         * omission - ImageIO decoders (and any third-party codec registered through the
+         * ImageIO SPI) are allowed to throw unchecked exceptions on malformed or truncated
+         * input. Before issue #135, such an exception escaped the loader thread and wedged
+         * the visualizer for the rest of the session.
+         * </p>
+         * <p>
+         * Images whose aspect ratio would make {@link ImageScroller} build an absurd
+         * allocation are treated exactly like corrupt files: WARNING plus placeholder.
+         * </p>
+         *
+         * @param imageFile The image file to load. May be null.
+         * @return The loaded image, or the placeholder if it could not be loaded or is not
+         *         safe to hand to the image scroller.
+         */
+        private BufferedImage loadImageWithFallback(File imageFile) {
+            if (imageFile == null) {
+                return createPlaceholderImage();
+            }
+            try {
+                logger.info("Loading track image: " + imageFile.getAbsolutePath());
+                BufferedImage image = ImageUtil.loadImage(imageFile);
+                if (!isSafeForScroller(image.getWidth(), image.getHeight(), width, height)) {
+                    logger.warning("AlbumArtVisualizer: track image " + imageFile.getAbsolutePath() + " (" +
+                                   image.getWidth() + "x" + image.getHeight() +
+                                   ") has an extreme aspect ratio; ignoring it.");
+                    return createPlaceholderImage();
                 }
-            }).start();
+                return image;
+            }
+            catch (IOException ioe) {
+                logger.warning("AlbumArtVisualizer: unable to load track image " + imageFile.getAbsolutePath() +
+                               ": " + ioe.getMessage());
+            }
+            catch (RuntimeException re) {
+                // Unchecked decoder failures on malformed/truncated files (issue #135).
+                // Appending the exception itself (toString) covers unchecked exceptions
+                // whose getMessage() is null.
+                logger.warning("AlbumArtVisualizer: failed to decode track image " + imageFile.getAbsolutePath() +
+                               ": " + re);
+            }
+            return createPlaceholderImage();
+        }
+
+        /**
+         * Issue #135: the tiny fallback image used whenever a track/album image cannot be
+         * loaded or is not safe to display. We default to a very small image. This seems
+         * goofy, but setting this is preferable to "null" in the case that something goes
+         * wrong, because otherwise we'd end up calling the loader over and over every time
+         * renderFrame() is invoked, in the case of an image that can't be loaded. So, default
+         * to a very small image, and renderFrame() ignores such small images. That way we
+         * only hit the loader code once (no per-frame retry storm).
+         */
+        private BufferedImage createPlaceholderImage() {
+            return new BufferedImage(2, 2, BufferedImage.TYPE_INT_ARGB);
+        }
+
+        /**
+         * Issue #135: rejects images that would make {@link ImageScroller#setImage(BufferedImage)}
+         * build an absurd (or outright impossible) allocation. The scroller's fit computation
+         * (swing-extras 3.0.0) scales one axis of the source to exactly match the display and
+         * lets the other axis follow the source's aspect ratio, with no bounds of its own: a
+         * 1x2000 source in a 1920x1080 window makes it attempt a 1920x3840000 BufferedImage,
+         * which dies with {@link NegativeArraySizeException} once the byte count overflows an
+         * int. Musicplayer must stay robust regardless of whether that scroller bug is ever
+         * fixed upstream, hence this musicplayer-local check.
+         * <p>
+         * This predicate mirrors the scroller's computation and rejects anything whose fit
+         * dimensions fall outside (0, {@link #MAX_SCROLLER_FIT_DIMENSION}]. It is deliberately
+         * a pure, static function of the four dimensions, so it can be unit-tested without
+         * threads or a display (issue #135, "What" item 5).
+         * </p>
+         *
+         * @param sourceWidth   Width of the source image, in pixels.
+         * @param sourceHeight  Height of the source image, in pixels.
+         * @param displayWidth  Width of the display window, in pixels.
+         * @param displayHeight Height of the display window, in pixels.
+         * @return true if the scroller would produce sane fit dimensions for this
+         *         source/display combination.
+         */
+        static boolean isSafeForScroller(int sourceWidth, int sourceHeight,
+                                         int displayWidth, int displayHeight) {
+            if (sourceWidth <= 0 || sourceHeight <= 0 || displayWidth <= 0 || displayHeight <= 0) {
+                return false;
+            }
+
+            // Mirror ImageScroller.setImage()'s branch structure exactly: landscape sources
+            // (wider than tall) are fitted by height; everything else, by width.
+            double fitWidth;
+            double fitHeight;
+            if (sourceWidth > sourceHeight) {
+                fitWidth = sourceWidth * ((double) displayHeight / sourceHeight);
+                fitHeight = displayHeight;
+            }
+            else {
+                fitWidth = displayWidth;
+                fitHeight = sourceHeight * ((double) displayWidth / sourceWidth);
+            }
+
+            return fitWidth >= 1.0 && fitWidth <= MAX_SCROLLER_FIT_DIMENSION
+                    && fitHeight >= 1.0 && fitHeight <= MAX_SCROLLER_FIT_DIMENSION;
         }
 
         @Override
