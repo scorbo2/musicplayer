@@ -94,6 +94,13 @@ and per-frame timing (including delta time, so your animation speed doesn't depe
 The default implementation of the new method delegates to the old two-argument one, so 4.x extensions - which all
 override the legacy method - keep working untouched. The legacy method is deprecated but not going anywhere.
 
+The context also carries live audio analysis of the current track via `getAudio()` - an `AudioAnalysis` view
+with per-band spectrum energies, bass/mid/treble group levels, overall level, playback position, and playback
+state. A visualizer pulls that data every frame (into an array it owns, so nothing is ever dispatched to it)
+and reacts to the music. MusicPlayer 5.0 ships a reference audio-reactive visualizer - `SpectrumBarsVisualizer`
+in the built-in `ExtraVisualizers` extension - that demonstrates the whole pattern, and
+[Exercise 3](developer_exercise3.md) walks through how to build one.
+
 Once we have that abstract class in place, we can add a method to our `MusicPlayerExtension` class:
 
 ```java
