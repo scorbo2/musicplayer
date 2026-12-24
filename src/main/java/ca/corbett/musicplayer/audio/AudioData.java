@@ -30,11 +30,26 @@ public class AudioData {
     private static final float DEFAULT_WAVEFORM_SAMPLE_RATE = 44100f;
     private static final int DEFAULT_WAVEFORM_FRAMES_PER_BUCKET = 512;
 
+    /**
+     * Issue #131: hop size for spectrum windows. Matches the two-argument
+     * {@link SpectrumAnalyzer}'s default (FFT size / 2), so a timeline built here agrees with an
+     * analyzer configured from the same defaults.
+     */
+    private static final int DEFAULT_SPECTRUM_FRAMES_PER_WINDOW = SpectrumAnalyzer.DEFAULT_FFT_SIZE / 2;
+
     private final File sourceFile;
     private BufferedImage waveformImage;
     private AudioMetadata metadata;
     private final int durationSeconds;
     private final WaveformPeaks waveformPeaks;
+
+    /**
+     * Issue #131: the time-indexed spectrum analysis for this track, built by the same decode
+     * pass that fills {@link #waveformPeaks} (one decode, two outputs - design doc §3.2). Created
+     * empty here and populated incrementally by
+     * {@link ca.corbett.musicplayer.ui.WaveformBuildThread}.
+     */
+    private final SpectrumTimeline spectrumTimeline;
 
     /**
      * Lightweight constructor used by the new streaming pipeline.
@@ -44,6 +59,7 @@ public class AudioData {
         this.metadata = AudioMetadata.fromFile(sourceFile);
         this.durationSeconds = Math.max(0, this.metadata.getDurationSeconds());
         this.waveformPeaks = createWaveformPeaks(sourceFile);
+        this.spectrumTimeline = createSpectrumTimeline(sourceFile);
     }
 
     private static WaveformPeaks createWaveformPeaks(File sourceFile) {
@@ -61,6 +77,35 @@ public class AudioData {
                     DEFAULT_WAVEFORM_CHANNELS,
                     DEFAULT_WAVEFORM_SAMPLE_RATE,
                     DEFAULT_WAVEFORM_FRAMES_PER_BUCKET);
+        }
+    }
+
+    /**
+     * Issue #131: creates the (empty) spectrum timeline for this track.
+     * <p>
+     * The sample rate here must agree with what the decode pass sees, because the timeline maps
+     * playback positions to window indices using it. That agreement holds by construction: the
+     * decode stream comes from {@link AudioUtil#openPlaybackStream}, which preserves the source's
+     * sample rate and channel count (it only normalizes encoding/width), so probing the source
+     * format here - the same probe the waveform peaks use - is sufficient.
+     * </p>
+     */
+    private static SpectrumTimeline createSpectrumTimeline(File sourceFile) {
+        try (AudioInputStream audioInputStream = AudioSystem.getAudioInputStream(sourceFile)) {
+            AudioFormat format = audioInputStream.getFormat();
+            float sampleRate = format.getSampleRate() > 0 ? format.getSampleRate() : DEFAULT_WAVEFORM_SAMPLE_RATE;
+            return new SpectrumTimeline(SpectrumAnalyzer.DEFAULT_BAND_COUNT,
+                                        sampleRate,
+                                        DEFAULT_SPECTRUM_FRAMES_PER_WINDOW);
+        } catch (Exception ex) {
+            logger.log(Level.WARNING,
+                    "Unable to determine audio format for spectrum timeline initialization, using defaults for "
+                            + sourceFile,
+                    ex);
+            return new SpectrumTimeline(
+                    SpectrumAnalyzer.DEFAULT_BAND_COUNT,
+                    DEFAULT_WAVEFORM_SAMPLE_RATE,
+                    DEFAULT_SPECTRUM_FRAMES_PER_WINDOW);
         }
     }
 
@@ -110,6 +155,16 @@ public class AudioData {
 
     public WaveformPeaks getWaveformPeaks() {
         return waveformPeaks;
+    }
+
+    /**
+     * Issue #131: returns the spectrum timeline for this track. The returned instance is populated
+     * incrementally by the decode pass (see {@link #getWaveformPeaks()} for the sibling data), so
+     * readers must treat its contents - and its completeness flag - as in-flux until the build
+     * finishes.
+     */
+    public SpectrumTimeline getSpectrumTimeline() {
+        return spectrumTimeline;
     }
 
     /**

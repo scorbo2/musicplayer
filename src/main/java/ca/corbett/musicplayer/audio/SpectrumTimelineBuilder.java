@@ -23,9 +23,13 @@ import java.util.logging.Logger;
  * {@code keepGoing}-style supplier checked between chunks.
  * </p>
  * <p>
- * <strong>Note on live wiring:</strong> this class is not yet connected to the playback path. That
- * connection lands with the {@code VisualizerContext} contract ticket, where there is finally a
- * consumer to justify it. Until then it exists to be tested.
+ * <strong>Note on live wiring:</strong> the live playback path does <em>not</em> use this class.
+ * Since Issue #131 the spectrum is built by
+ * {@link ca.corbett.musicplayer.ui.WaveformBuildThread} as a second output of the existing waveform
+ * decode pass, so that one decode produces both the peaks and the timeline (design doc §3.2).
+ * This class remains the standalone, stream-in/timeline-out form of the same pipeline - useful for
+ * analyzing a stream that isn't going through the player, and kept under test as the reference for
+ * how the inline path behaves.
  * </p>
  *
  * @author scorbo2

@@ -17,6 +17,7 @@ import ca.corbett.musicplayer.extensions.MusicPlayerExtension;
 import ca.corbett.musicplayer.ui.UIReloadable;
 import ca.corbett.musicplayer.ui.VisualizationManager;
 import ca.corbett.musicplayer.ui.VisualizationTrackInfo;
+import ca.corbett.musicplayer.ui.VisualizerContext;
 
 import java.awt.Color;
 import java.awt.Graphics2D;
@@ -137,7 +138,6 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
         // Issue #129: fractional (was int) and advanced by elapsed time, not by a fixed
         // amount per frame:
         private float gradientPosition;
-        private long lastFrameNanos;
         int width;
         int height;
 
@@ -180,7 +180,6 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
         @Override
         public void initialize(int width, int height) {
             gradientPosition = 0;
-            lastFrameNanos = System.nanoTime(); // Issue #129: anchor for elapsed-time motion
             this.width = width;
             this.height = height;
 
@@ -229,26 +228,28 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
 
         /**
          * Invoked by the Application's animation loop to draw a single frame of the animation.
-         * We advance the wave position based on elapsed time (via System.nanoTime) rather than
-         * by a fixed increment per frame, so the animation travels at a consistent speed no
-         * matter what frame rate the application happens to be achieving (Issue #129).
+         * Issue #131: migrated to the context-based render entry point. The elapsed time used to
+         * advance the wave position comes from the render loop's context (a monotonic delta shared
+         * by every visualizer) instead of a private System.nanoTime() measurement, which is what
+         * makes the animation travel at a consistent speed no matter what frame rate the
+         * application happens to be achieving (Issue #129, design doc §4.5).
          *
-         * @param graphics  A Graphics2D object we can use for drawing.
-         * @param trackInfo Information about the currently playing track (ignored here).
+         * @param context Everything needed to render this frame.
          */
         @Override
-        public void renderFrame(Graphics2D graphics, VisualizationTrackInfo trackInfo) {
+        public void renderFrame(VisualizerContext context) {
+            Graphics2D graphics = context.getGraphics();
 
-            // Issue #129: work out how far along in the gradient we are, based on the time
-            // that has actually elapsed since our previous frame:
-            long nowNanos = System.nanoTime();
-            float elapsedSeconds = (nowNanos - lastFrameNanos) / 1_000_000_000f;
-            lastFrameNanos = nowNanos;
+            // Issue #129/#131: work out how far along in the gradient we are, based on the time
+            // that has actually elapsed since our previous frame. The context hands us the raw
+            // delta; we still clamp it ourselves so a long stall (GC pause, debugger breakpoint,
+            // window occlusion) can't produce a huge catch-up jump when rendering resumes:
+            float elapsedSeconds = (float) context.getDeltaTimeSeconds();
             if (elapsedSeconds > MAX_FRAME_DELTA_SECONDS) {
                 elapsedSeconds = MAX_FRAME_DELTA_SECONDS;
             }
             if (elapsedSeconds < 0) {
-                elapsedSeconds = 0; // defensive; a nanoTime delta shouldn't ever go backwards
+                elapsedSeconds = 0; // defensive; a delta between two monotonic timestamps shouldn't go backwards
             }
 
             // Grab our configuration values:
@@ -551,7 +552,9 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
         }
 
         @Override
-        public void renderFrame(Graphics2D g, VisualizationTrackInfo trackInfo) {
+        public void renderFrame(VisualizerContext context) {
+            Graphics2D g = context.getGraphics();
+            VisualizationTrackInfo trackInfo = context.getTrackInfo();
             g.setColor(Color.BLACK);
             g.fillRect(0, 0, width, height);
 

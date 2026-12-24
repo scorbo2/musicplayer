@@ -3,6 +3,8 @@ https://github.com/scorbo2/musicplayer
 Author: Steve Corbett
 
 Version 5.0 [TODO - release date] - Major visualizer release!
+  #131 - Visualizer contract: audio-reactive visualizers via VisualizerContext and live AudioAnalysis wiring
+  #130 - New audio data layer: SpectrumTimeline and AudioAnalysis
   #129 - Improved visualization performance; windowed fallback removed
   #128 - add graphics acceleration startup option and logging
 
