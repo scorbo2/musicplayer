@@ -67,13 +67,39 @@ public static abstract class Visualizer {
     }
 
     public abstract void initialize(int width, int height);
-    public abstract void renderFrame(Graphics2D g, VisualizationTrackInfo trackInfo);
+
+    // Preferred render entry point as of MusicPlayer 5.0:
+    public void renderFrame(VisualizerContext context) {
+        renderFrame(context.getGraphics(), context.getTrackInfo());
+    }
+
+    // Retained (with an unchanged signature) for backward compatibility with 4.x extensions:
+    @Deprecated
+    public void renderFrame(Graphics2D g, VisualizationTrackInfo trackInfo) {
+    }
+
     public abstract void stop();
 }
 ```
 
 Here we're defining the bare-bones API that an extension Visualizer will have to fulfill. This is the contract
 between the musicplayer application code and the extension.
+
+A note on that `renderFrame` situation, because it is the one place this contract has to be careful: extensions
+are downloaded dynamically at runtime, so changing the signature of an existing method would orphan every
+installed extension jar on upgrade. MusicPlayer 5.0 solved this with a context object (Issue #131). New
+visualizers override `renderFrame(VisualizerContext)`, which carries the graphics, the track info, the current
+time's audio analysis (`getAudio()`), the waveform view (`getWaveform()`), the owning graphics configuration,
+and per-frame timing (including delta time, so your animation speed doesn't depend on the achieved frame rate).
+The default implementation of the new method delegates to the old two-argument one, so 4.x extensions - which all
+override the legacy method - keep working untouched. The legacy method is deprecated but not going anywhere.
+
+The context also carries live audio analysis of the current track via `getAudio()` - an `AudioAnalysis` view
+with per-band spectrum energies, bass/mid/treble group levels, overall level, playback position, and playback
+state. A visualizer pulls that data every frame (into an array it owns, so nothing is ever dispatched to it)
+and reacts to the music. MusicPlayer 5.0 ships a reference audio-reactive visualizer - `SpectrumBarsVisualizer`
+in the built-in `ExtraVisualizers` extension - that demonstrates the whole pattern, and
+[Exercise 3](developer_exercise3.md) walks through how to build one.
 
 Once we have that abstract class in place, we can add a method to our `MusicPlayerExtension` class:
 

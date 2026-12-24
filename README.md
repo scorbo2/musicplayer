@@ -36,9 +36,9 @@ with nice visualizations for my own personal use.
 
 You can download an installer tarball for Linux here:
 
-- [http://www.corbett.ca/apps/MusicPlayer-4.2.tar.gz](http://www.corbett.ca/apps/MusicPlayer-4.2.tar.gz)
+- [http://www.corbett.ca/apps/MusicPlayer-5.0.tar.gz](http://www.corbett.ca/apps/MusicPlayer-5.0.tar.gz)
 - Size: 23MB
-- SHA-256: `91b1f747c99fca8a0a08c358b703b8210c280268e2ad090bbc8fff2bd36e2890`
+- SHA-256: `TODO`
 
 Alternatively, if you have Java 25 and Maven, you can clone the repo and build the project locally:
 
@@ -47,7 +47,7 @@ git clone https://github.com/scorbo2/musicplayer.git
 cd musicplayer
 mvn package # Requires Java 25 or higher!
 cd target
-java -jar musicplayer-4.2.jar # Launch the application manually
+java -jar musicplayer-5.0.jar # Launch the application manually
 ```
 
 If you have my [make-installer](https://github.com/scorbo2/install-scripts/) scripts installed and you are building
@@ -63,6 +63,7 @@ such as being able to right-click on audio files in your file explorer and selec
 - [Controlling log output](docs/user_guide_logging.md)
 - **NEW in 3.0 release:** [Dynamically discovering and installing extensions](docs/user_guide_extension_manager.md)
 - **NEW in 3.1 release:** [Single instance mode](docs/user_guide_single_instance_mode.md)
+- **NEW in 5.0 release:** [Accelerated graphics](docs/accelerated_graphics.md)
 
 ## Developer guide
 

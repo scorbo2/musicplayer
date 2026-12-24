@@ -1,6 +1,5 @@
 package ca.corbett.musicplayer.ui;
 
-import ca.corbett.extras.image.ImagePanel;
 import ca.corbett.musicplayer.AppConfig;
 import ca.corbett.musicplayer.extensions.MusicPlayerExtensionManager;
 
@@ -16,7 +15,6 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
-import java.util.Random;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -29,6 +27,22 @@ import java.util.logging.Logger;
 public class VisualizationThread implements Runnable {
 
     private static final Logger logger = Logger.getLogger(VisualizationThread.class.getName());
+
+    /**
+     * Issue #129: how often the bouncing text overlay is re-rendered, in nanoseconds.
+     * Measured with elapsed time rather than a nominal per-frame delay subtraction, so
+     * slow frames can no longer stretch the "one second" refresh interval.
+     */
+    private static final long OVERLAY_REFRESH_INTERVAL_NANOS = 1_000_000_000L;
+
+    /**
+     * Issue #136: the "please stand by" pause symbol always uses this fixed 75% opacity.
+     * AlphaComposite is immutable and thread-safe, so one shared instance serves every frame
+     * instead of re-creating it (and re-looking it up in the JDK's internal composite cache)
+     * on every paused frame.
+     */
+    private static final AlphaComposite PAUSED_COMPOSITE =
+            AlphaComposite.getInstance(AlphaComposite.SRC_OVER, 0.75f);
 
     public enum AnimationSpeed {
         LOW("Low", 90),
@@ -89,9 +103,15 @@ public class VisualizationThread implements Runnable {
     private int width;
     private int height;
     private boolean textOverlayEnabled;
-    private boolean isFullScreen;
     private boolean hasWarnedOnFrameException;
-    private ImagePanel imagePanel;
+    private boolean hasWarnedOnContentsLost;
+
+    // Issue #136: cache of the text overlay's Composite, rebuilt only when the configured opacity
+    // actually changes (opacity is config-driven and only moves on a settings reload). These are
+    // render-thread confined: only run() reads or writes them, so no synchronization is needed.
+    // The opacity sentinel starts at -1 (an impossible opacity) to force a first-frame build:
+    private AlphaComposite overlayComposite;
+    private float overlayCompositeOpacity = -1f;
     private JFrame visFrame;
     private volatile boolean isRenderingPaused;
     private boolean isFileTriggerActive;
@@ -217,14 +237,6 @@ public class VisualizationThread implements Runnable {
         }
     }
 
-    public void setFullScreen(boolean full) {
-        isFullScreen = full;
-    }
-
-    public void setImagePanel(ImagePanel panel) {
-        imagePanel = panel;
-    }
-
     /**
      * Reports whether this thread is currently running (animating) or not. You can use
      * stop() to stop and kill the thread.
@@ -258,6 +270,7 @@ public class VisualizationThread implements Runnable {
     public void run() {
         running = true;
         hasWarnedOnFrameException = false;
+        hasWarnedOnContentsLost = false;
 
         // Get a handle on the buffer strategy (created by VisualizationWindow):
         BufferStrategy strategy = visFrame.getBufferStrategy();
@@ -274,8 +287,6 @@ public class VisualizationThread implements Runnable {
         //height = env.getScreenDevices()[deviceCount - 1].getDisplayMode().getHeight();
         int textBoxY = height - ((int) (height / 3));
 
-        // Create a double buffer for this GraphicsConfiguration:
-        //BufferedImage dbuffer = conf.createCompatibleImage(width, height);
         logger.log(Level.INFO, "VisualizationThread created; rendering at {0}x{1}", new Object[]{width, height});
 
         // Initialize the currently selected visualizer from application settings.
@@ -311,24 +322,41 @@ public class VisualizationThread implements Runnable {
             }
         }
 
-        // we want to re-render the text overlay every 1s or so (if it's enabled):
-        Random rand = new Random();
-        int overlayRenderCountdown = 0;
-        int overlayX = rand.nextInt(width);
-        int overlayY = rand.nextInt(height);
-        int overlayDeltaX = rand.nextInt(10) > 5 ? 1 : -1;
-        int overlayDeltaY = rand.nextInt(10) > 5 ? 1 : -1;
+        // we want to re-render the text overlay every 1s or so (if it's enabled).
+        // Issue #136 follow-up: the bouncing position/direction state now lives in
+        // BouncingTextOverlay, which keeps the physics testable without a window:
+        BouncingTextOverlay bouncingOverlay = BouncingTextOverlay.randomWithin(width, height);
         BufferedImage textOverlay = null;
         VisualizationOverlay overlay = VisualizationOverlay.getInstance();
-        BufferedImage image = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
+        // Issue #129: offsetting the baseline into the past forces an immediate first overlay
+        // render. A zero baseline can't be trusted to read as "old enough", since nanoTime()
+        // has an unspecified origin and could start below our one-second interval. Every
+        // subsequent refresh is measured against actual elapsed time:
+        long lastOverlayRenderNanos = System.nanoTime() - OVERLAY_REFRESH_INTERVAL_NANOS;
+
+        // Issue #131: per-frame timing for the VisualizerContext. The delta baseline starts at
+        // "now" so the first frame of the run reports (approximately) zero elapsed time:
+        long lastFrameStartNanos = System.nanoTime();
+        long frameCount = 0;
 
         // Animation loop:
         while (running) {
-            long frameStartTime = System.currentTimeMillis();
+            // Issue #129: frame pacing uses a monotonic clock, so wall-clock adjustments
+            // (NTP sync, the user changing the system time) can't stretch or compress frames:
+            long frameStartTimeNanos = System.nanoTime();
+
+            // Issue #131: this frame's elapsed time, measured off the same monotonic clock the
+            // pacer uses. Note that the baseline advances on every loop iteration, including the
+            // black "please stand by" frames rendered while paused, so a visualizer never sees a
+            // giant catch-up delta after a pause. It can still see one after a true stall (GC
+            // pause, debugger breakpoint), so visualizers that must not jump clamp it:
+            double deltaTimeSeconds = (frameStartTimeNanos - lastFrameStartNanos) / 1_000_000_000.0;
+            lastFrameStartNanos = frameStartTimeNanos;
+            long thisFrameCount = frameCount++;
 
             // MPLAY-55: there's a very intermittent and hard to reproduce NPE here where
             //           the strategy can sometimes be null.
-            if (isFullScreen && strategy == null) {
+            if (strategy == null) {
                 logger.log(Level.INFO, "MPLAY-55 NPE avoidance code triggered! No cause for alarm unless this message repeats.");
                 strategy = visFrame.getBufferStrategy(); // try again, no idea why sometimes 1st time fails
             }
@@ -337,21 +365,16 @@ public class VisualizationThread implements Runnable {
             // Issue #117: if the visualization window has been disposed while we were between
             // frames (e.g. the user stopped the visualization), the frame's peer goes away and
             // the buffer strategy calls will throw IllegalStateException ("Component must have
-            // a valid peer"). We guard both strategy calls (here and at show() below) and exit
-            // the loop gracefully instead of letting the exception blow up as an uncaught error:
+            // a valid peer"). We guard this call (and the show() below) and exit the loop
+            // gracefully instead of letting the exception blow up as an uncaught error:
             Graphics2D g;
-            if (isFullScreen) {
-                try {
-                    g = (Graphics2D) strategy.getDrawGraphics();
-                }
-                catch (IllegalStateException e) {
-                    logger.log(Level.FINE, "Visualization window went away; stopping animation loop.", e);
-                    stop();
-                    break;
-                }
+            try {
+                g = (Graphics2D) strategy.getDrawGraphics();
             }
-            else {
-                g = image.createGraphics();
+            catch (IllegalStateException e) {
+                logger.log(Level.FINE, "Visualization window went away; stopping animation loop.", e);
+                stop();
+                break;
             }
             // Take a single snapshot for the entire frame: the volatile reference can change
             // mid-frame (a progress tick or metadata edit landing between the visualizer call
@@ -362,18 +385,37 @@ public class VisualizationThread implements Runnable {
             // Any unexpected failure inside the frame pipeline (for example, a misbehaving
             // third-party visualizer) must not be allowed to kill our animation thread, so we
             // catch and log rather than propagate (Issue #107):
+            boolean presentFrame = true;
             try {
                 if (isRenderingPaused) {
                     g.setColor(Color.BLACK);
                     g.fillRect(0, 0, width, height); // please stand by
                 } else {
-                    effectiveVisualizer.renderFrame(g, snapshot);
+                    // Issue #131: the render loop now hands the visualizer a per-frame context
+                    // carrying everything it might need (audio analysis, waveform view, graphics
+                    // configuration, timing) instead of a bare (Graphics2D, trackInfo) pair.
+                    // The audio/waveform views are pulled from the AudioPanel each frame - two
+                    // cheap volatile reads, no allocation - so a track change is picked up on
+                    // the very next frame:
+                    AudioPanel audioPanel = AudioPanel.getInstance();
+                    VisualizerContext context = new VisualizerContext(
+                        g,
+                        snapshot,
+                        audioPanel.getAudioAnalysis(),
+                        audioPanel.getWaveformAccess(),
+                        g.getDeviceConfiguration(),
+                        frameStartTimeNanos,
+                        deltaTimeSeconds,
+                        thisFrameCount,
+                        width,
+                        height);
+                    effectiveVisualizer.renderFrame(context);
                 }
 
                 // Draw a "paused" symbol in the center if the media player is paused:
                 if (AudioPanel.getInstance().getPanelState() == AudioPanel.PanelState.PAUSED) {
                     Composite oldComposite = g.getComposite();
-                    g.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, 0.75f));
+                    g.setComposite(PAUSED_COMPOSITE); // Issue #136: shared constant, no per-frame allocation
                     g.setColor(Color.LIGHT_GRAY);
                     int centerX = (int) (width / 2d);
                     int centerY = (int) (height / 2d);
@@ -384,9 +426,12 @@ public class VisualizationThread implements Runnable {
 
                 // Render the text overlay if needed:
                 if (textOverlayEnabled) {
-                    overlayRenderCountdown -= animationSpeed.delayMs;
-                    if (overlayRenderCountdown <= 0) {
-                        overlayRenderCountdown = 1000; // 1s
+                    // Issue #129: refresh based on elapsed time, not a nominal per-frame delay
+                    // subtraction. The old approach let slow frames stretch the supposed one
+                    // second refresh interval:
+                    long nowNanos = System.nanoTime();
+                    if (nowNanos - lastOverlayRenderNanos >= OVERLAY_REFRESH_INTERVAL_NANOS) {
+                        lastOverlayRenderNanos = nowNanos;
                         overlay.setTrackInfo(snapshot);
                         textOverlay = overlay.render();
                     }
@@ -396,34 +441,39 @@ public class VisualizationThread implements Runnable {
                         if (effectiveVisualizer.reserveBottomGutter()) {
                             overlayBottom = textBoxY;
                         }
-                        overlayX += overlayDeltaX;
-                        if (overlayX > (width - textOverlay.getWidth())) {
-                            overlayX = width - textOverlay.getWidth();
-                            overlayDeltaX = -overlayDeltaX;
-                        }
-                        if (overlayX < 0) {
-                            overlayX = 0;
-                            overlayDeltaX = -overlayDeltaX;
-                        }
-                        overlayY += overlayDeltaY;
-                        if (overlayY > (overlayBottom - textOverlay.getHeight())) {
-                            overlayY = overlayBottom - textOverlay.getHeight();
-                            overlayDeltaY = -overlayDeltaY;
-                        }
-                        if (overlayY < 0) {
-                            overlayY = 0;
-                            overlayDeltaY = -overlayDeltaY;
-                        }
+                        bouncingOverlay.advanceAndBounce(width, overlayBottom,
+                                                         textOverlay.getWidth(), textOverlay.getHeight());
 
                         // Display transparently if needed:
-                        g.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, overlay.getOpacity()));
+                        // Issue #136: cache the composite against the last-seen opacity rather than
+                        // building a fresh AlphaComposite every frame. Float equality is safe here:
+                        // the value comes straight from config and is either unchanged or replaced
+                        // wholesale on a settings reload, so there is no partial-update tearing.
+                        float overlayOpacity = overlay.getOpacity();
+                        if (overlayOpacity != overlayCompositeOpacity) {
+                            overlayComposite = AlphaComposite.getInstance(AlphaComposite.SRC_OVER, overlayOpacity);
+                            overlayCompositeOpacity = overlayOpacity;
+                        }
+                        g.setComposite(overlayComposite);
 
-                        g.drawImage(textOverlay, overlayX, overlayY, null);
+                        g.drawImage(textOverlay, bouncingOverlay.getX(), bouncingOverlay.getY(), null);
                     }
                 }
 
-                if (isFullScreen && strategy.contentsLost()) {
-                    logger.severe("Buffer strategy contents lost!");
+                // Issue #129: contentsLost() reports whether the draw buffer was lost since the
+                // last getDrawGraphics() call (e.g. a display reconfiguration). Presenting a lost
+                // buffer would show stale or garbage contents, so we skip show() for this frame;
+                // the next iteration re-renders the full frame from scratch and presents that:
+                if (strategy.contentsLost()) {
+                    presentFrame = false;
+                    // Issue #136: a persistently lost buffer would otherwise log once per frame
+                    // (up to 40 warnings/sec at HIGH pacing), so warn only once per visualization,
+                    // mirroring how hasWarnedOnFrameException limits the frame-exception log:
+                    if (!hasWarnedOnContentsLost) {
+                        hasWarnedOnContentsLost = true;
+                        logger.warning("Buffer strategy contents lost; skipping presentation of this frame"
+                            + " (this is only shown ONCE per visualization).");
+                    }
                 }
             }
             catch (RuntimeException e) {
@@ -439,7 +489,7 @@ public class VisualizationThread implements Runnable {
                 g.dispose();
             }
 
-            if (isFullScreen) {
+            if (presentFrame) {
                 // Issue #117 (cont.): the window can also be disposed between getDrawGraphics()
                 // and show(), so this call needs the same graceful handling:
                 try {
@@ -451,9 +501,6 @@ public class VisualizationThread implements Runnable {
                     break;
                 }
             }
-            else {
-                imagePanel.setImage(image);
-            }
 
             // There's a weird bug either in the JRE or possibly in the OS where lack of regular
             // mouse movement over the window will cause the priority of the thread to get ramped
@@ -462,10 +509,13 @@ public class VisualizationThread implements Runnable {
 
             try {
                 // If we've exceeded our animationDelay time then there's no need to sleep:
-                // Otherwise, sleep for the remainder of our animationDelay time between frames:
-                long remainingTime = (frameStartTime + animationSpeed.delayMs) - System.currentTimeMillis();
-                if (remainingTime > 0) {
-                    Thread.sleep(remainingTime);
+                // Otherwise, sleep for the remainder of our animationDelay time between frames.
+                // Issue #129: all pacing math is done off the monotonic clock (see
+                // frameStartTimeNanos above), with nanosecond precision so the sleep is as
+                // accurate as the platform allows:
+                long remainingNanos = (frameStartTimeNanos + (animationSpeed.delayMs * 1_000_000L)) - System.nanoTime();
+                if (remainingNanos > 0) {
+                    Thread.sleep(remainingNanos / 1_000_000L, (int) (remainingNanos % 1_000_000L));
                 }
             } catch (InterruptedException ignored) {
                 stop();

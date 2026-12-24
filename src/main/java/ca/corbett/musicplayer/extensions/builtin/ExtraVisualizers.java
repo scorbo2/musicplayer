@@ -14,16 +14,20 @@ import ca.corbett.musicplayer.AppConfig;
 import ca.corbett.musicplayer.Version;
 import ca.corbett.musicplayer.actions.ReloadUIAction;
 import ca.corbett.musicplayer.extensions.MusicPlayerExtension;
+import ca.corbett.musicplayer.ui.AudioAnalysis;
 import ca.corbett.musicplayer.ui.UIReloadable;
 import ca.corbett.musicplayer.ui.VisualizationManager;
 import ca.corbett.musicplayer.ui.VisualizationTrackInfo;
+import ca.corbett.musicplayer.ui.VisualizerContext;
 
 import java.awt.Color;
 import java.awt.Graphics2D;
+import java.awt.RenderingHints;
 import java.awt.image.BufferedImage;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.logging.Logger;
@@ -40,6 +44,7 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
 
     private final RollingWaveVisualizer rollingWaves;
     private final AlbumArtVisualizer albumArtVisualizer;
+    private final SpectrumBarsVisualizer spectrumBars;
 
     public ExtraVisualizers() {
         info = new AppExtensionInfo.Builder("Extra visualizers")
@@ -55,6 +60,7 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
 
         rollingWaves = new RollingWaveVisualizer();
         albumArtVisualizer = new AlbumArtVisualizer();
+        spectrumBars = new SpectrumBarsVisualizer();
     }
 
     @Override
@@ -71,12 +77,14 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
         List<AbstractProperty> props = new ArrayList<>();
         props.addAll(rollingWaves.getProperties());
         props.addAll(albumArtVisualizer.getProperties());
+        props.addAll(spectrumBars.getProperties());
         return props;
     }
 
     @Override
     public void reloadUI() {
         albumArtVisualizer.reloadUI();
+        spectrumBars.reloadUI();
     }
 
     @Override
@@ -95,6 +103,7 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
 
         visualizers.add(rollingWaves);
         visualizers.add(albumArtVisualizer);
+        visualizers.add(spectrumBars);
 
         return visualizers;
     }
@@ -111,6 +120,21 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
         private static final String wavelengthPropName = "Visualizers.Rolling Waves.wavelength";
         private static final String waveSpeedPropName = "Visualizers.Rolling Waves.waveSpeed";
 
+        /**
+         * Issue #129: motion is now driven by elapsed time rather than per-frame increments, so
+         * the wave travels at the same speed regardless of the frame rate actually being achieved.
+         * We anchor the conversion to the render loop's default HIGH pacing (25 ms per frame,
+         * i.e. 40 fps) so the animation looks the same as the old frame-based code did on a
+         * machine that was keeping up with the loop.
+         */
+        private static final float NOMINAL_FRAME_SECONDS = 0.025f;
+
+        /**
+         * Issue #129: clamp the per-frame delta so a long stall (GC pause, debugger breakpoint,
+         * window occlusion) can't produce a huge catch-up jump when rendering resumes.
+         */
+        private static final float MAX_FRAME_DELTA_SECONDS = 0.25f;
+
         private Color startColor;
         private Color endColor;
         private DIRECTION direction;
@@ -118,7 +142,9 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
         private int waveSpeed;
         private Color[] gradientPrecompute;
         private BufferedImage buffer;
-        private int gradientPosition;
+        // Issue #129: fractional (was int) and advanced by elapsed time, not by a fixed
+        // amount per frame:
+        private float gradientPosition;
         int width;
         int height;
 
@@ -191,7 +217,9 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
             // Precompute the gradient image itself:
             int bufferWidth = direction == DIRECTION.HORIZONTAL ? limit * 2 : width;
             int bufferHeight = direction == DIRECTION.HORIZONTAL ? height : limit * 2;
-            buffer = new BufferedImage(bufferWidth, bufferHeight, BufferedImage.TYPE_INT_ARGB);
+            // Issue #129: interpolateColor() only ever produces opaque colours, so the alpha
+            // channel of this buffer was pure waste (memory, and per-pixel compositing work):
+            buffer = new BufferedImage(bufferWidth, bufferHeight, BufferedImage.TYPE_INT_RGB);
             Graphics2D graphics = (Graphics2D) buffer.createGraphics();
             for (int i = 0; i < limit * 2; i++) {
                 graphics.setColor(gradientPrecompute[i]);
@@ -207,46 +235,60 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
 
         /**
          * Invoked by the Application's animation loop to draw a single frame of the animation.
-         * We use internal state variables to determine how far along in the gradient we are
-         * and draw as appropriate. Note we don't have to worry about timing of the loop here,
-         * that is handled by the Application.
+         * Issue #131: migrated to the context-based render entry point. The elapsed time used to
+         * advance the wave position comes from the render loop's context (a monotonic delta shared
+         * by every visualizer) instead of a private System.nanoTime() measurement, which is what
+         * makes the animation travel at a consistent speed no matter what frame rate the
+         * application happens to be achieving (Issue #129, design doc §4.5).
          *
-         * @param graphics  A Graphics2D object we can use for drawing.
-         * @param trackInfo Information about the currently playing track (ignored here).
+         * @param context Everything needed to render this frame.
          */
         @Override
-        public void renderFrame(Graphics2D graphics, VisualizationTrackInfo trackInfo) {
+        public void renderFrame(VisualizerContext context) {
+            Graphics2D graphics = context.getGraphics();
+
+            // Issue #129/#131: work out how far along in the gradient we are, based on the time
+            // that has actually elapsed since our previous frame. The context hands us the raw
+            // delta; we still clamp it ourselves so a long stall (GC pause, debugger breakpoint,
+            // window occlusion) can't produce a huge catch-up jump when rendering resumes:
+            float elapsedSeconds = (float) context.getDeltaTimeSeconds();
+            if (elapsedSeconds > MAX_FRAME_DELTA_SECONDS) {
+                elapsedSeconds = MAX_FRAME_DELTA_SECONDS;
+            }
+            if (elapsedSeconds < 0) {
+                elapsedSeconds = 0; // defensive; a delta between two monotonic timestamps shouldn't go backwards
+            }
 
             // Grab our configuration values:
             int limit = wavelength;
             int speed = waveSpeed;
 
-            // If our gradient is horizontal, fill from left to right:
-            if (direction == DIRECTION.HORIZONTAL) {
-                graphics.drawImage(buffer, -gradientPosition, 0, null);
-                graphics.drawImage(buffer, buffer.getWidth() - gradientPosition, 0, null);
+            // Note that we don't simply increment by one here, we want to increment by our
+            // "speed" config field scaled by elapsed time. This allows the user to set a value
+            // higher than one to make the animation "move" more rapidly, at a rate that is
+            // independent of the achieved frame rate:
+            gradientPosition += speed * elapsedSeconds / NOMINAL_FRAME_SECONDS;
+            if (gradientPosition >= (limit * 2)) {
+                gradientPosition %= (limit * 2);
+            }
+            int position = (int) gradientPosition;
 
-                for (int x = (buffer.getWidth() - gradientPosition); x < width; x += buffer.getWidth()) {
+            // If our gradient is horizontal, fill from left to right. Issue #129: the old code
+            // drew the second tile explicitly and then started its tiling loop on that same
+            // tile, drawing it twice. One tile up front, then loop for the rest:
+            if (direction == DIRECTION.HORIZONTAL) {
+                graphics.drawImage(buffer, -position, 0, null);
+                for (int x = buffer.getWidth() - position; x < width; x += buffer.getWidth()) {
                     graphics.drawImage(buffer, x, 0, null);
                 }
             }
 
             // Otherwise, fill from top to bottom:
             else {
-                graphics.drawImage(buffer, 0, -gradientPosition, null);
-                graphics.drawImage(buffer, 0, buffer.getHeight() - gradientPosition, null);
-
-                for (int y = (buffer.getHeight() - gradientPosition); y <= height; y += buffer.getHeight()) {
+                graphics.drawImage(buffer, 0, -position, null);
+                for (int y = buffer.getHeight() - position; y < height; y += buffer.getHeight()) {
                     graphics.drawImage(buffer, 0, y, null);
                 }
-            }
-
-            // Now increment our state variable. Note that we don't simply ++ here, we want to increment
-            // by our "speed" config field. This allows the user to set a value higher than one to make
-            // the animation "move" more rapidly:
-            gradientPosition += speed;
-            if (gradientPosition >= (limit * 2)) {
-                gradientPosition = 0;
             }
         }
 
@@ -325,6 +367,17 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
         private static final String BOUNCE_ZONE_PROP = "Visualizers.Album Art.bounceZone";
         private static final String BOUNCE_EASING_STRENGTH_PROP = "Visualizers.Album Art.easingStrength";
 
+        /**
+         * Issue #135: the widest/tallest any single axis of the scroller's fitted image is
+         * allowed to become. ImageScroller pins one axis of the source to the display dimension
+         * and lets the other axis follow the source's aspect ratio, with no bounds of its own,
+         * so this cap is what stops extreme aspect ratios (a 1x2000 sliver, a 2000x1 strip)
+         * from driving multi-gigabyte allocations. 16384px is far beyond any legitimate album
+         * art or panorama, while keeping the worst-case allocation (cap x display dimension x
+         * 4 bytes) survivable even on 4K+ displays.
+         */
+        private static final int MAX_SCROLLER_FIT_DIMENSION = 16384;
+
         public enum OversizeHandling {
             SCALE_TO_FIT("Scale to fit screen"),
             STRETCH_TO_FIT("Stretch to fit screen"),
@@ -348,7 +401,28 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
         private OversizeHandling oversizeHandling;
         BufferedImage image;
         private ImageScroller imageScroller;
+        // Issue #135: this flag's entire lifecycle belongs to asyncImageLoad()/loadAndPublish():
+        // it is set when the loader thread starts and cleared in that thread's finally block,
+        // unconditionally. Never clear it anywhere else - a flag stuck at true permanently
+        // wedges the visualizer (see loadAndPublish() for the full story).
         private volatile boolean isLoadInProgress;
+
+        // Issue #129: pre-scaled render cache. The source image used to be resampled to the
+        // destination size on every single frame; we now scale it once per track/size/mode
+        // change and blit the result at integer offsets thereafter. updateRenderCache() and
+        // the blit offsets are render-thread confined, but releaseRenderCache() also runs
+        // from reset(), which the image loader thread (setImageData) and the EDT (initialize/
+        // stop via setTrackInfo) can invoke. Those cross-thread invalidations are
+        // unsynchronized and best-effort: worst case is a harmless double flush and one
+        // wasted rebuild. This matches the pre-existing unsynchronized pattern of the
+        // image field itself, so we're not making anything worse:
+        private BufferedImage renderCacheImage;
+        private BufferedImage renderCacheSource; // identity of the source the cache was built from
+        private int renderCacheWidth;            // window width the cache was built for
+        private int renderCacheHeight;           // window height the cache was built for
+        private OversizeHandling renderCacheMode;
+        private int renderCacheX;                // integer blit offset for the cached image
+        private int renderCacheY;
 
         public AlbumArtVisualizer() {
             super(NAME);
@@ -458,12 +532,18 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
         /**
          * Invoked internally by our image loading thread, so we don't block the rendering
          * thread when loading track or album images.
+         * <p>
+         * Issue #135: note that this method does <b>not</b> clear {@link #isLoadInProgress}.
+         * That used to happen on the third line of this method, which meant any throwable
+         * escaping the loader thread before this point (or anywhere inside it) left the flag
+         * stuck at true forever. The flag's lifecycle now belongs entirely to
+         * {@link #loadAndPublish(File)}, whose finally block guarantees it is cleared.
+         * </p>
          *
          * @param image The loaded image.
          */
         private void setImageData(BufferedImage image) {
             reset();
-            this.isLoadInProgress = false;
             this.image = image;
             imageScroller.setImage(image);
         }
@@ -500,7 +580,9 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
         }
 
         @Override
-        public void renderFrame(Graphics2D g, VisualizationTrackInfo trackInfo) {
+        public void renderFrame(VisualizerContext context) {
+            Graphics2D g = context.getGraphics();
+            VisualizationTrackInfo trackInfo = context.getTrackInfo();
             g.setColor(Color.BLACK);
             g.fillRect(0, 0, width, height);
 
@@ -517,47 +599,23 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
                     return;
                 }
 
-                // If we're set to stretch the image, do it:
-                if (oversizeHandling == OversizeHandling.STRETCH_TO_FIT) {
-                    g.drawImage(imageScroller.getImage(), 0, 0, width, height, null);
+                // Issue #129: the stretch-to-fit and scale-to-fit paths used to resample the
+                // source image on every single frame, even when nothing had changed. We now
+                // scale the source once (whenever the track, window size, or mode changes) and
+                // blit the cached result at integer offsets:
+                boolean canUseRenderCache = oversizeHandling == OversizeHandling.STRETCH_TO_FIT
+                                            || oversizeHandling == OversizeHandling.SCALE_TO_FIT
+                                            || (image.getWidth() <= width && image.getHeight() <= height);
+                if (canUseRenderCache) {
+                    updateRenderCache(image);
+                    if (renderCacheImage != null) {
+                        g.drawImage(renderCacheImage, renderCacheX, renderCacheY, null);
+                    }
                 }
 
-                // Otherwise, check to see if a scale is necessary:
-                else if (oversizeHandling == OversizeHandling.SCALE_TO_FIT || (image.getWidth() <= width && image.getHeight() <= height)) {
-                    float zoomFactor;
-                    float imgAspect = (float)image.getWidth() / (float)image.getHeight();
-                    float myAspect = (float)width / (float)height;
-                    if (imgAspect >= 1.0) {
-                        if (myAspect >= imgAspect) {
-                            zoomFactor = (float)height / image.getHeight();
-                        }
-                        else {
-                            zoomFactor = (float)width / image.getWidth();
-                        }
-                    }
-                    else {
-                        if (myAspect <= imgAspect) {
-                            zoomFactor = (float)width / image.getWidth();
-                        }
-                        else {
-                            zoomFactor = (float)height / image.getHeight();
-                        }
-                    }
-
-                    if (zoomFactor <= 0.0) {
-                        zoomFactor = 1;
-                    }
-
-                    // Figure out our actual image dimensions:
-                    int imgWidth = (int) (image.getWidth() * zoomFactor);
-                    int imgHeight = (int) (image.getHeight() * zoomFactor);
-                    int centerX = (width / 2) - (imgWidth / 2);
-                    int centerY = (height / 2) - (imgHeight / 2);
-                    g.drawImage(image, centerX, centerY, imgWidth, imgHeight, null);
-                }
-
-                // Otherwise, scale and scroll:
+                // Otherwise, the image is oversized for scroll-and-pan mode: hand it to the scroller:
                 else {
+                    releaseRenderCache(); // not used in this mode; don't hold onto the memory
                     imageScroller.renderFrame(g);
                 }
             }
@@ -571,6 +629,7 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
         }
 
         private void reset() {
+            releaseRenderCache(); // Issue #129: don't hold onto scaled copies of a dead image
             if (image != null) {
                 image.flush();
                 image = null;
@@ -578,30 +637,271 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
             }
         }
 
+        /**
+         * Issue #129: (re)builds the pre-scaled render cache if the source image, the window
+         * size, or the oversize mode has changed since the last build. Invoked from the render
+         * thread only, so all cache state stays confined to that thread.
+         *
+         * @param source The raw loaded image to scale from.
+         */
+        private void updateRenderCache(BufferedImage source) {
+            boolean isStale = renderCacheImage == null
+                              || renderCacheSource != source
+                              || renderCacheWidth != width
+                              || renderCacheHeight != height
+                              || renderCacheMode != oversizeHandling;
+            if (!isStale) {
+                return;
+            }
+
+            releaseRenderCache();
+            renderCacheSource = source;
+            renderCacheWidth = width;
+            renderCacheHeight = height;
+            renderCacheMode = oversizeHandling;
+
+            int targetWidth;
+            int targetHeight;
+            if (oversizeHandling == OversizeHandling.STRETCH_TO_FIT) {
+                // Stretch the source to fill the window, ignoring its aspect ratio:
+                targetWidth = width;
+                targetHeight = height;
+                renderCacheX = 0;
+                renderCacheY = 0;
+            }
+            else {
+                // Scale to fit, centered. This is the same math the old per-frame code used;
+                // we just compute it once instead of every frame:
+                float zoomFactor;
+                float imgAspect = (float) source.getWidth() / (float) source.getHeight();
+                float myAspect = (float) width / (float) height;
+                if (imgAspect >= 1.0) {
+                    if (myAspect >= imgAspect) {
+                        zoomFactor = (float) height / source.getHeight();
+                    }
+                    else {
+                        zoomFactor = (float) width / source.getWidth();
+                    }
+                }
+                else {
+                    if (myAspect <= imgAspect) {
+                        zoomFactor = (float) width / source.getWidth();
+                    }
+                    else {
+                        zoomFactor = (float) height / source.getHeight();
+                    }
+                }
+
+                if (zoomFactor <= 0.0) {
+                    zoomFactor = 1;
+                }
+
+                targetWidth = (int) (source.getWidth() * zoomFactor);
+                targetHeight = (int) (source.getHeight() * zoomFactor);
+                renderCacheX = (width / 2) - (targetWidth / 2);
+                renderCacheY = (height / 2) - (targetHeight / 2);
+            }
+
+            if (targetWidth <= 0 || targetHeight <= 0) {
+                // Degenerate source aspect ratio: the old code's drawImage() call would have
+                // drawn nothing in this case, so we cache nothing and draw nothing:
+                return;
+            }
+
+            renderCacheImage = scaleImage(source, targetWidth, targetHeight);
+        }
+
+        /**
+         * Issue #129: scales the given source image to the given target size, once. We pay the
+         * resampling cost once per track/size change instead of once per frame, which is also
+         * what makes it affordable to use high-quality interpolation hints here (the same ones
+         * ImageScroller uses internally) rather than Java2D's blocky nearest-neighbour default.
+         *
+         * @param source       The image to scale.
+         * @param targetWidth  Desired width of the result.
+         * @param targetHeight Desired height of the result.
+         * @return A new image containing the scaled source.
+         */
+        private BufferedImage scaleImage(BufferedImage source, int targetWidth, int targetHeight) {
+            // Preserve the source's image type, so that any alpha it carries is composited
+            // exactly as it was when we drew the raw source onto the (black) background.
+            // One exception: TYPE_CUSTOM can't be reconstructed (the BufferedImage constructor
+            // throws IllegalArgumentException for it), so we fall back to ARGB, which carries
+            // any alpha the source had anyway:
+            int sourceType = (source.getType() == BufferedImage.TYPE_CUSTOM)
+                             ? BufferedImage.TYPE_INT_ARGB
+                             : source.getType();
+            BufferedImage scaled = new BufferedImage(targetWidth, targetHeight, sourceType);
+            Graphics2D g = scaled.createGraphics();
+            g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+            g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
+            g.drawImage(source, 0, 0, targetWidth, targetHeight, null);
+            g.dispose();
+            return scaled;
+        }
+
+        /**
+         * Issue #129: releases the pre-scaled render cache, freeing its memory.
+         */
+        private void releaseRenderCache() {
+            if (renderCacheImage != null) {
+                renderCacheImage.flush();
+                renderCacheImage = null;
+            }
+            renderCacheSource = null;
+        }
+
+        /**
+         * Issue #135: kicks off the asynchronous image loader for the given file.
+         * <p>
+         * The loader thread is named ("AlbumArt image loader") so that if anything ever does
+         * escape it, the resulting log entry says what died instead of an anonymous
+         * "Thread-0". The {@code isLoadInProgress} flag is set here and cleared exclusively
+         * in {@link #loadAndPublish(File)}'s finally block.
+         * </p>
+         *
+         * @param imageFile The image file to load, or null if there is nothing to load.
+         */
         private void asyncImageLoad(File imageFile) {
             isLoadInProgress = true;
-            final AlbumArtVisualizer thisVisualizer = this;
-            new Thread(new Runnable() {
-                @Override
-                public void run() {
-                    // We default to a very small image. This seems goofy, but setting this
-                    // is preferable to "null" in the case that something goes wrong, because
-                    // otherwise we'd end up calling this over and over every time renderFrame()
-                    // is invoked, in the case of an image that can't be loaded. So, default
-                    // to a very small image, and we'll add some logic in the render loop to
-                    // just ignore such small images. That way we only hit this code once.
-                    BufferedImage image = new BufferedImage(2, 2, BufferedImage.TYPE_INT_ARGB);
-                    try {
-                        if (imageFile != null) {
-                            logger.info("Loading track image: " + imageFile.getAbsolutePath());
-                            image = ImageUtil.loadImage(imageFile);
-                        }
-                    } catch (IOException ioe) {
-                        logger.severe("Unable to load track image: " + ioe.getMessage());
-                    }
-                    thisVisualizer.setImageData(image);
+            Thread loaderThread = new Thread(() -> loadAndPublish(imageFile), "AlbumArt image loader");
+            loaderThread.start();
+        }
+
+        /**
+         * Issue #135: the entire body of the image loader thread. Two guarantees live here:
+         * <ol>
+         * <li>{@link #loadImageWithFallback(File)} never throws for any Exception-family
+         * failure - corrupt files, unchecked decoder exceptions, and out-of-bounds aspect
+         * ratios all degrade to the tiny placeholder image - so the only thing that can
+         * still fail below is the handoff to the {@link ImageScroller} itself.</li>
+         * <li>The finally block clears {@code isLoadInProgress} unconditionally, even if the
+         * JVM throws an {@link Error} (e.g. OOM while allocating a legitimately enormous
+         * image). That flag used to be cleared only inside {@link #setImageData(BufferedImage)},
+         * the last statement of the loader, so any throwable escaping before that point left
+         * it stuck at true forever: renderFrame()'s retry gate
+         * ({@code !isLoadInProgress && sourceFile != null}) would never fire again, and
+         * nothing short of an application restart could revive the visualizer.</li>
+         * </ol>
+         *
+         * @param imageFile The image file to load. May be null.
+         */
+        private void loadAndPublish(File imageFile) {
+            try {
+                setImageData(loadImageWithFallback(imageFile));
+            }
+            finally {
+                isLoadInProgress = false;
+            }
+        }
+
+        /**
+         * Issue #135: loads the given image file, falling back to the tiny placeholder image
+         * if anything at all goes wrong. Every failure path logs a WARNING naming the
+         * offending file.
+         * <p>
+         * We catch {@link IOException} as well as {@link RuntimeException}: the declared
+         * {@code throws IOException} on {@link ImageUtil#loadImage(File)} is a lie of
+         * omission - ImageIO decoders (and any third-party codec registered through the
+         * ImageIO SPI) are allowed to throw unchecked exceptions on malformed or truncated
+         * input. Before issue #135, such an exception escaped the loader thread and wedged
+         * the visualizer for the rest of the session.
+         * </p>
+         * <p>
+         * Images whose aspect ratio would make {@link ImageScroller} build an absurd
+         * allocation are treated exactly like corrupt files: WARNING plus placeholder.
+         * </p>
+         *
+         * @param imageFile The image file to load. May be null.
+         * @return The loaded image, or the placeholder if it could not be loaded or is not
+         *         safe to hand to the image scroller.
+         */
+        private BufferedImage loadImageWithFallback(File imageFile) {
+            if (imageFile == null) {
+                return createPlaceholderImage();
+            }
+            try {
+                logger.info("Loading track image: " + imageFile.getAbsolutePath());
+                BufferedImage image = ImageUtil.loadImage(imageFile);
+                if (!isSafeForScroller(image.getWidth(), image.getHeight(), width, height)) {
+                    logger.warning("AlbumArtVisualizer: track image " + imageFile.getAbsolutePath() + " (" +
+                                   image.getWidth() + "x" + image.getHeight() +
+                                   ") has an extreme aspect ratio; ignoring it.");
+                    return createPlaceholderImage();
                 }
-            }).start();
+                return image;
+            }
+            catch (IOException ioe) {
+                logger.warning("AlbumArtVisualizer: unable to load track image " + imageFile.getAbsolutePath() +
+                               ": " + ioe.getMessage());
+            }
+            catch (RuntimeException re) {
+                // Unchecked decoder failures on malformed/truncated files (issue #135).
+                // Appending the exception itself (toString) covers unchecked exceptions
+                // whose getMessage() is null.
+                logger.warning("AlbumArtVisualizer: failed to decode track image " + imageFile.getAbsolutePath() +
+                               ": " + re);
+            }
+            return createPlaceholderImage();
+        }
+
+        /**
+         * Issue #135: the tiny fallback image used whenever a track/album image cannot be
+         * loaded or is not safe to display. We default to a very small image. This seems
+         * goofy, but setting this is preferable to "null" in the case that something goes
+         * wrong, because otherwise we'd end up calling the loader over and over every time
+         * renderFrame() is invoked, in the case of an image that can't be loaded. So, default
+         * to a very small image, and renderFrame() ignores such small images. That way we
+         * only hit the loader code once (no per-frame retry storm).
+         */
+        private BufferedImage createPlaceholderImage() {
+            return new BufferedImage(2, 2, BufferedImage.TYPE_INT_ARGB);
+        }
+
+        /**
+         * Issue #135: rejects images that would make {@link ImageScroller#setImage(BufferedImage)}
+         * build an absurd (or outright impossible) allocation. The scroller's fit computation
+         * (swing-extras 3.0.0) scales one axis of the source to exactly match the display and
+         * lets the other axis follow the source's aspect ratio, with no bounds of its own: a
+         * 1x2000 source in a 1920x1080 window makes it attempt a 1920x3840000 BufferedImage,
+         * which dies with {@link NegativeArraySizeException} once the byte count overflows an
+         * int. Musicplayer must stay robust regardless of whether that scroller bug is ever
+         * fixed upstream, hence this musicplayer-local check.
+         * <p>
+         * This predicate mirrors the scroller's computation and rejects anything whose fit
+         * dimensions fall outside (0, {@link #MAX_SCROLLER_FIT_DIMENSION}]. It is deliberately
+         * a pure, static function of the four dimensions, so it can be unit-tested without
+         * threads or a display (issue #135, "What" item 5).
+         * </p>
+         *
+         * @param sourceWidth   Width of the source image, in pixels.
+         * @param sourceHeight  Height of the source image, in pixels.
+         * @param displayWidth  Width of the display window, in pixels.
+         * @param displayHeight Height of the display window, in pixels.
+         * @return true if the scroller would produce sane fit dimensions for this
+         *         source/display combination.
+         */
+        static boolean isSafeForScroller(int sourceWidth, int sourceHeight,
+                                         int displayWidth, int displayHeight) {
+            if (sourceWidth <= 0 || sourceHeight <= 0 || displayWidth <= 0 || displayHeight <= 0) {
+                return false;
+            }
+
+            // Mirror ImageScroller.setImage()'s branch structure exactly: landscape sources
+            // (wider than tall) are fitted by height; everything else, by width.
+            double fitWidth;
+            double fitHeight;
+            if (sourceWidth > sourceHeight) {
+                fitWidth = sourceWidth * ((double) displayHeight / sourceHeight);
+                fitHeight = displayHeight;
+            }
+            else {
+                fitWidth = displayWidth;
+                fitHeight = sourceHeight * ((double) displayWidth / sourceWidth);
+            }
+
+            return fitWidth >= 1.0 && fitWidth <= MAX_SCROLLER_FIT_DIMENSION
+                    && fitHeight >= 1.0 && fitHeight <= MAX_SCROLLER_FIT_DIMENSION;
         }
 
         @Override
@@ -662,6 +962,316 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
             // Otherwise, strip off the last extension and add the new one:
             String newName = basename.substring(0, basename.lastIndexOf("."));
             return newName + "." + newExtension;
+        }
+    }
+
+    /**
+     * The reference audio-reactive visualizer for MusicPlayer 5.0 (Issue #132).
+     * <p>
+     * A classic graphic equalizer: one vertical bar per frequency band (32 bars with the standard
+     * analysis - see {@code SpectrumAnalyzer.DEFAULT_BAND_COUNT} - but the bar count adapts to
+     * whatever {@link AudioAnalysis#getBandCount()} reports), centered on the horizontal mid-line
+     * of the screen and mirrored above and below it.
+     * </p>
+     * <p>
+     * This visualizer exists as much for developers as for users. It is the canonical, in-repo
+     * example of the 5.0 audio-reactive contract ({@link VisualizerContext} + {@link AudioAnalysis})
+     * and the worked example behind the "Audio-reactive visualizers" section of
+     * {@code docs/developer_exercise3.md}. If you are writing your own audio-reactive visualizer,
+     * copy from this class.
+     * </p>
+     *
+     * <h2>Patterns demonstrated</h2>
+     * <ul>
+     * <li>Overriding {@link VisualizationManager.Visualizer#renderFrame(VisualizerContext)} - the
+     * 5.0 render entry point - instead of the deprecated legacy two-argument method.</li>
+     * <li>Pulling the spectrum via {@link AudioAnalysis#getSpectrum(float[])} into a caller-owned,
+     * pre-allocated array, so the per-frame read path is allocation-free (design doc §4.2).</li>
+     * <li>Branching on {@link AudioAnalysis#isAvailable()} and rendering a defined standby frame
+     * when no analysis is ready, instead of black-screening (design doc §3.7).</li>
+     * <li>Frame-rate-independent motion: the bar decay envelope is driven by
+     * {@link VisualizerContext#getDeltaTimeSeconds()}, not by per-frame increments (design doc
+     * §4.5).</li>
+     * <li>Deliberately cheap rendering: a black fill plus N axis-aligned {@code fillRect} calls per
+     * frame - no gradients, no antialiasing hints, no offscreen buffers. Simple fills are the
+     * cheapest thing Java2D does (design doc §2.2), and keeping the frame cost this low is what
+     * makes the reactive behavior the obvious thing on screen.</li>
+     * <li>User-configurable appearance via a {@link ColorProperty} published through
+     * {@link ExtraVisualizers#createConfigProperties()}, re-read live on UI reload.</li>
+     * </ul>
+     *
+     * @author scorbo2
+     * @since 2026-12-23
+     */
+    public static class SpectrumBarsVisualizer extends VisualizationManager.Visualizer implements UIReloadable {
+
+        public static final String NAME = "Spectrum bars";
+        private static final Logger logger = Logger.getLogger(SpectrumBarsVisualizer.class.getName());
+
+        private static final String BAR_COLOR_PROP = "Visualizers.Spectrum Bars.barColor";
+        private static final String LABEL_PROP = "Visualizers.Spectrum Bars.label";
+
+        /**
+         * Bar color used until (or unless) a configured value can be read. Serves as the field
+         * initializer, the fallback when the properties infrastructure isn't reachable (e.g. a bare
+         * unit-test context with no {@link AppConfig}), and the default registered with the
+         * {@link ColorProperty} itself.
+         */
+        private static final Color DEFAULT_BAR_COLOR = Color.GREEN;
+
+        /**
+         * A full-scale bar reaches this fraction of the available half-height (the distance from
+         * the center line to the top or bottom of the screen). The remaining margin keeps
+         * full-energy bars from touching the screen edges, which reads as clipping rather than
+         * as a design choice.
+         */
+        private static final float MAX_HEIGHT_RATIO = 0.9f;
+
+        /**
+         * Each bar occupies this percentage of its horizontal slot; the remainder is the gap
+         * between bars. A percentage (rather than a fixed pixel gap) keeps the proportions right
+         * at any resolution or bar count.
+         */
+        private static final int BAR_WIDTH_PERCENT = 80;
+
+        /**
+         * Bars never fall below this fraction of full scale, so the display always shows the
+         * shape of the equalizer - even in silence, with no analysis data, or with playback
+         * stopped. This is the "defined silent frame" half of the graceful-degradation contract
+         * (design doc §3.7): the visualizer renders <em>something</em> at all times.
+         */
+        private static final float IDLE_LEVEL = 0.03f;
+
+        /**
+         * Release rate of the decay envelope: the fraction of full-scale energy a bar sheds per
+         * second once its peak has passed. 1.5 means a full-scale bar takes about 0.67 seconds to
+         * fall to silence. Tuning knob - higher feels snappier, lower feels more fluid.
+         */
+        private static final float DECAY_PER_SECOND = 1.5f;
+
+        /**
+         * Clamp on the per-frame delta, so a long stall (GC pause, debugger breakpoint, window
+         * occlusion) can't produce a huge catch-up jump when rendering resumes. Same pattern -
+         * different threshold - as {@code RollingWaveVisualizer}.
+         */
+        private static final double MAX_DELTA_SECONDS = 0.1;
+
+        private Color barColor = DEFAULT_BAR_COLOR;
+
+        /**
+         * Scratch arrays, sized to the current band count and reused every frame. They are
+         * render-thread confined (the visualization thread is the only caller of renderFrame), and
+         * they are (re)allocated only when the band count changes - never per frame.
+         */
+        private float[] spectrumBuffer;
+        private float[] displayLevels;
+
+        public SpectrumBarsVisualizer() {
+            super(NAME);
+        }
+
+        public List<AbstractProperty> getProperties() {
+            List<AbstractProperty> props = new ArrayList<>();
+            props.add(LabelProperty.createLabel(LABEL_PROP,
+                    "<html>The " + NAME + " visualizer is a classic graphic equalizer:<br>" +
+                            "one bar per frequency band, mirrored above and below the center line<br>" +
+                            "of the screen, driven live by the current track's spectrum analysis.</html>"));
+            props.add(new ColorProperty(BAR_COLOR_PROP, "Bar color:", ColorSelectionType.SOLID)
+                          .setSolidColor(DEFAULT_BAR_COLOR));
+            return props;
+        }
+
+        /**
+         * Note that the width/height parameters are deliberately ignored. New-style visualizers
+         * take their dimensions from the per-frame {@link VisualizerContext} instead (as
+         * {@code StandardVisualizer} does), which stays correct across window resizes and moves to
+         * a different-resolution monitor. The only thing this visualizer needs at initialize time
+         * is its configured appearance.
+         */
+        @Override
+        public void initialize(int width, int height) {
+            barColor = loadBarColorFromConfig();
+        }
+
+        /**
+         * Re-reads the configured bar color, so a change made in application settings takes effect
+         * on the next UI reload without requiring the visualizer to be swapped out. Invoked on the
+         * EDT (via ReloadUIAction) while the render thread may be reading {@code barColor}: that's
+         * a benign race - it's a single reference assignment, and the worst case is one frame drawn
+         * in the old color - which is the same best-effort pattern {@code AlbumArtVisualizer} uses
+         * for its own settings.
+         */
+        @Override
+        public void reloadUI() {
+            barColor = loadBarColorFromConfig();
+        }
+
+        /**
+         * Renders one frame of the equalizer.
+         * <p>
+         * This is the heart of the reference implementation, and it is deliberately short. The
+         * full per-frame story is: clear the background, pull the current spectrum into our own
+         * array, run the decay envelope, draw the bars. Everything expensive was decided once,
+         * elsewhere (see the class comment).
+         * </p>
+         */
+        @Override
+        public void renderFrame(VisualizerContext context) {
+            Graphics2D g = context.getGraphics();
+            int width = context.getWidth();
+            int height = context.getHeight();
+
+            // Black background: the classic equalizer look. It's also the right technical choice -
+            // Java2D has no additive blend mode, but bright colors over black read as additive to
+            // the eye anyway (design doc §4.10).
+            g.setColor(Color.BLACK);
+            g.fillRect(0, 0, width, height);
+
+            AudioAnalysis audio = context.getAudio();
+            int bandCount = audio.getBandCount();
+            if (bandCount < 1) {
+                // The contract guarantees >= 1, so this is purely defensive: a defined do-nothing
+                // frame (black background already painted) rather than a division-by-zero deeper
+                // in the geometry math.
+                return;
+            }
+            ensureScratchBuffers(bandCount);
+
+            // THE audio-reactive branch (design doc §3.7). When real analysis data exists, pull it
+            // into our pre-allocated array - that single call is the entire "input" side of this
+            // visualizer. When it doesn't (decode pass still running, playback stopped, no track),
+            // zero the buffer explicitly: the envelope below then releases every bar toward its
+            // idle level, which is the defined standby frame. (Without the explicit zeroing, a
+            // track that stops mid-song would leave the last frame's spectrum sitting in the
+            // buffer, and the bars would freeze at those stale values forever.)
+            if (audio.isAvailable()) {
+                audio.getSpectrum(spectrumBuffer);
+            }
+            else {
+                Arrays.fill(spectrumBuffer, 0f);
+            }
+
+            updateDisplayLevels(context.getDeltaTimeSeconds());
+            drawBars(g, width, height, bandCount);
+        }
+
+        @Override
+        public void stop() {
+            // Release the scratch arrays. renderFrame() re-allocates them via
+            // ensureScratchBuffers() if the visualizer is ever started again, so stop() stays a
+            // pure cleanup step with no hidden re-initialization obligations.
+            spectrumBuffer = null;
+            displayLevels = null;
+        }
+
+        /**
+         * (Re)sizes the scratch arrays if the band count has changed since last time. The band
+         * count is stable for the lifetime of one analysis, but can legitimately differ between
+         * tracks, so it is re-checked every frame. The check is a length comparison - essentially
+         * free - and allocation only happens on an actual change, which keeps the per-frame path
+         * allocation-free (design doc §4.2).
+         *
+         * @param bandCount The band count reported by {@link AudioAnalysis#getBandCount()}.
+         */
+        private void ensureScratchBuffers(int bandCount) {
+            if (spectrumBuffer == null || spectrumBuffer.length != bandCount) {
+                spectrumBuffer = new float[bandCount];
+                displayLevels = new float[bandCount];
+            }
+        }
+
+        /**
+         * Advances the fast-attack / slow-release envelope that sits between the raw spectrum and
+         * the drawn bars. Raw per-frame spectrum data is jittery; this envelope is what makes the
+         * display read as a musical instrument rather than a flickering barcode: bars snap up
+         * instantly on transients (attack), then fall at a fixed, frame-rate-independent rate
+         * (release).
+         * <p>
+         * The release rate is multiplied by the context's delta time rather than applied per
+         * frame, which is what makes the decay look identical at 20 fps and 60 fps (design doc
+         * §4.5). The delta is clamped so a long stall can't produce a huge one-frame drop.
+         * </p>
+         *
+         * @param rawDeltaSeconds Seconds elapsed since the previous frame, as supplied by
+         *                        {@link VisualizerContext#getDeltaTimeSeconds()}.
+         */
+        private void updateDisplayLevels(double rawDeltaSeconds) {
+            double deltaSeconds = Math.min(Math.max(rawDeltaSeconds, 0.0), MAX_DELTA_SECONDS);
+            float decayAmount = (float) (DECAY_PER_SECOND * deltaSeconds);
+
+            for (int band = 0; band < displayLevels.length; band++) {
+                float target = spectrumBuffer[band];
+                if (target >= displayLevels[band]) {
+                    // Attack: a rising band is tracked instantly, so transients read as sharp.
+                    displayLevels[band] = target;
+                }
+                else {
+                    // Release: fall at a fixed rate per second, but never below the current target
+                    // (a band whose energy is still rising must not be dragged down by the release).
+                    displayLevels[band] = Math.max(target, displayLevels[band] - decayAmount);
+                }
+            }
+        }
+
+        /**
+         * Draws the bars: one centered, mirrored rectangle per band. Each bar is a vertical rect
+         * straddling the horizontal center line, with its half-height proportional to the band's
+         * displayed energy - so the whole display is symmetric about that line, the way a classic
+         * centered equalizer is.
+         *
+         * @param g         The frame's graphics. Never disposed here: the render loop owns it.
+         * @param width     Width of the render surface, in pixels.
+         * @param height    Height of the render surface, in pixels.
+         * @param bandCount Number of bands (and therefore bars) to draw.
+         */
+        private void drawBars(Graphics2D g, int width, int height, int bandCount) {
+            int centerY = height / 2;
+            float maxHalfHeight = centerY * MAX_HEIGHT_RATIO;
+
+            // Geometry: divide the width into one slot per band, and use most of each slot for the
+            // bar itself. Note that no rendering hints are set: axis-aligned fillRect is the
+            // cheapest thing Java2D does, and antialiasing would only add cost here.
+            int slotWidth = width / bandCount;
+            int barWidth = Math.max(1, (slotWidth * BAR_WIDTH_PERCENT) / 100);
+
+            g.setColor(barColor);
+            for (int band = 0; band < bandCount; band++) {
+                // The idle floor guarantees a visible stub even in total silence (design doc §3.7);
+                // the 1px minimum floor guarantees the stub survives tiny render surfaces.
+                float level = Math.max(displayLevels[band], IDLE_LEVEL);
+                float halfHeight = Math.max(1.0f, level * maxHalfHeight);
+
+                int x = (band * slotWidth) + ((slotWidth - barWidth) / 2);
+                int top = (int) Math.round(centerY - halfHeight);
+                int bottom = (int) Math.round(centerY + halfHeight);
+                g.fillRect(x, top, barWidth, bottom - top);
+            }
+        }
+
+        /**
+         * Reads the configured bar color, falling back to {@link #DEFAULT_BAR_COLOR} if the
+         * property is missing, the wrong type, or the whole properties infrastructure is
+         * unreachable (which is the normal state in a bare unit-test context, where no
+         * {@link AppConfig} has been built). A visualizer should degrade, not detonate, over a
+         * cosmetic setting.
+         *
+         * @return The configured bar color, or the default.
+         */
+        private Color loadBarColorFromConfig() {
+            try {
+                AbstractProperty prop = AppConfig.getInstance().getPropertiesManager().getProperty(BAR_COLOR_PROP);
+                if (prop instanceof ColorProperty colorProperty) {
+                    return colorProperty.getSolidColor();
+                }
+                logger.warning("SpectrumBarsVisualizer: expected a ColorProperty for '" + BAR_COLOR_PROP
+                               + "' but found " + (prop == null ? "nothing" : prop.getClass().getName())
+                               + "; using the default bar color.");
+            }
+            catch (RuntimeException re) {
+                logger.warning("SpectrumBarsVisualizer: unable to read bar color from config ("
+                               + re.getMessage() + "); using the default bar color.");
+            }
+            return DEFAULT_BAR_COLOR;
         }
     }
 }

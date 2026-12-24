@@ -215,8 +215,11 @@ public final class AudioLoadCoordinator {
         waveformRequestId = requestId;
         lastWaveformUiRefreshMillis = 0L;
         waveformRefreshQueued = false;
+        // Issue #131: the same decode pass fills both the waveform peaks and the track's spectrum
+        // timeline (one decode, two outputs - design doc §3.2):
         waveformBuildThread = new WaveformBuildThread(audioData.getSourceFile(),
                                                       audioData.getWaveformPeaks(),
+                                                      audioData.getSpectrumTimeline(),
                                                       () -> running && isCurrentRequest(requestId) && waveformRequestId == requestId,
                                                       () -> requestWaveformRefresh(requestId, audioData.getWaveformPeaks().isComplete()));
         waveformBuildThread.start();

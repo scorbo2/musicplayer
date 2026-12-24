@@ -34,6 +34,14 @@ This is the absolute bare-bones implementation of a Visualizer. But we want it t
 So, let's write some text on the screen and move it around. We'll start by adding class properties
 for the text and for its current position and cosmetic properties:
 
+> **Note (MusicPlayer 5.0+):** since 5.0, the preferred render entry point is
+> `renderFrame(VisualizerContext context)` (Issue #131). The context gives your visualizer the graphics,
+> the track info, live audio analysis (`getAudio()`), the waveform view (`getWaveform()`), and per-frame
+> timing - including delta time, so animation speed no longer depends on the achieved frame rate.
+> The legacy `renderFrame(Graphics2D, VisualizationTrackInfo)` method used throughout this exercise
+> still works - 4.x extensions override it and the application bridges to it automatically - but new
+> visualizers should override the context-based method instead.
+
 ```java
 private String text = "Hello there!";
 private Color backgroundColor = Color.BLACK;

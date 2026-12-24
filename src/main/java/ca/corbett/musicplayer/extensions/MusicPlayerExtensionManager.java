@@ -1,5 +1,6 @@
 package ca.corbett.musicplayer.extensions;
 
+import ca.corbett.extensions.AppExtensionInfo;
 import ca.corbett.extensions.ExtensionManager;
 import ca.corbett.extras.properties.KeyStrokeProperty;
 import ca.corbett.musicplayer.Actions;
@@ -63,6 +64,41 @@ public class MusicPlayerExtensionManager extends ExtensionManager<MusicPlayerExt
         }
         else {
             logger.warning("Supplied extension dir does not exist or is not readable: " + extDir.getAbsolutePath());
+        }
+
+        // Issue #131 (design doc §5.4): turn "extension silently misbehaves" into a diagnosable
+        // log line by warning about any target major-version mismatch:
+        warnOnTargetVersionMismatch();
+    }
+
+    /**
+     * Issue #131 (design doc §5.4): logs a warning for every loaded extension whose target
+     * application major version differs from the running application's.
+     * <p>
+     * The scan performed by {@link ExtensionManager#loadExtensions} already filters out dynamically
+     * loaded jars whose <em>extInfo.json</em> declares a mismatched major version, so this is
+     * mostly a belt-and-braces diagnostic: extensions added programmatically via
+     * {@link ExtensionManager#addExtension}, or loaded through other paths, bypass that scan
+     * entirely. An extension compiled against a different major version is exactly the case where
+     * silent misbehavior is most likely, and a warning at load time is the difference between a
+     * diagnosable log line and a user-visible mystery.
+     * </p>
+     */
+    private void warnOnTargetVersionMismatch() {
+        int appMajorVersion = AppExtensionInfo.extractMajorVersion(Version.VERSION);
+        for (MusicPlayerExtension extension : getAllLoadedExtensions()) {
+            AppExtensionInfo info = extension.getInfo();
+            if (info == null) {
+                continue;
+            }
+            int targetMajorVersion = info.getTargetAppMajorVersion();
+            if (targetMajorVersion != appMajorVersion) {
+                logger.warning("Extension \"" + info.getName() + "\" v" + info.getVersion()
+                    + " targets MusicPlayer major version "
+                    + ((targetMajorVersion == AppExtensionInfo.INVALID) ? "(unspecified)" : String.valueOf(targetMajorVersion))
+                    + ", but this application is major version " + appMajorVersion
+                    + " (full version: " + Version.VERSION + "); it may not work correctly.");
+            }
         }
     }
 

@@ -2,6 +2,15 @@ MusicPlayer Release Notes
 https://github.com/scorbo2/musicplayer
 Author: Steve Corbett
 
+Version 5.0 [TODO - release date] - Major visualizer release!
+  #136 - Don't allocate per-frame; extract bouncing text helper
+  #135 - Fix album art visualizer crash on extreme-aspect images
+  #132 - add reference audio-reactive visualizer
+  #131 - VisualizerContext and live AudioAnalysis wiring
+  #130 - New audio data layer: SpectrumTimeline and AudioAnalysis
+  #129 - Improved visualization performance; nuke windowed fallback
+  #128 - add graphics acceleration startup option and logging
+
 Version 4.2 [2026-12-19] - Maintenance release
   #123 - Regenerate waveform off the EDT on UI reload
   #119 - Fix minor rendering issues in visualizer overlay
