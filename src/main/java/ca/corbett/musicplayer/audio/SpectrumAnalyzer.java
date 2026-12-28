@@ -110,8 +110,11 @@ public class SpectrumAnalyzer {
      * @throws IllegalArgumentException If any argument is out of range.
      */
     public SpectrumAnalyzer(float sampleRate, int channels, int fftSize, int bandCount, int framesPerWindow) {
-        if (sampleRate <= 0) {
-            throw new IllegalArgumentException("sampleRate must be positive, but was: " + sampleRate);
+        // NaN and +Infinity both slip past a plain <= 0 check (NaN comparisons are always
+        // false, and Infinity is not <= 0): a sample rate like that would otherwise poison
+        // the band mapping with silently-wrong values instead of failing fast here.
+        if (!Float.isFinite(sampleRate) || sampleRate <= 0) {
+            throw new IllegalArgumentException("sampleRate must be positive and finite, but was: " + sampleRate);
         }
         if (channels < 1) {
             throw new IllegalArgumentException("channels must be >= 1, but was: " + channels);

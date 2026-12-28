@@ -271,6 +271,12 @@ class SpectrumAnalyzerTest {
         assertThrows(IllegalArgumentException.class, () -> new SpectrumAnalyzer(-1f, 1));
         assertThrows(IllegalArgumentException.class, () -> new SpectrumAnalyzer(44100f, 0));
         assertThrows(IllegalArgumentException.class, () -> new SpectrumAnalyzer(44100f, 1, 1024, 0));
+        // A NaN sample rate slips past a plain <= 0 check, since NaN comparisons are always
+        // false, and +Infinity is positive rather than <= 0:
+        assertThrows(IllegalArgumentException.class, () -> new SpectrumAnalyzer(Float.NaN, 1));
+        assertThrows(IllegalArgumentException.class, () -> new SpectrumAnalyzer(Float.NaN, 1, 1024, 32, 512));
+        assertThrows(IllegalArgumentException.class, () -> new SpectrumAnalyzer(Float.POSITIVE_INFINITY, 1));
+        assertThrows(IllegalArgumentException.class, () -> new SpectrumAnalyzer(Float.POSITIVE_INFINITY, 1, 1024, 32, 512));
     }
 
     @Test

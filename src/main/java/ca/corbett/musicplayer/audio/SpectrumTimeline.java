@@ -100,8 +100,8 @@ public class SpectrumTimeline {
         if (bandCount < 1) {
             throw new IllegalArgumentException("bandCount must be >= 1, but was: " + bandCount);
         }
-        if (sampleRate <= 0) {
-            throw new IllegalArgumentException("sampleRate must be positive, but was: " + sampleRate);
+        if (!Float.isFinite(sampleRate) || sampleRate <= 0) {
+            throw new IllegalArgumentException("sampleRate must be positive and finite, but was: " + sampleRate);
         }
         if (framesPerWindow < 1) {
             throw new IllegalArgumentException("framesPerWindow must be >= 1, but was: " + framesPerWindow);
@@ -347,24 +347,18 @@ public class SpectrumTimeline {
             return 0f;
         }
 
-        // Integer division means the groups tile the band range exactly, with any remainder
-        // falling into the treble group. That keeps the three groups disjoint and exhaustive
-        // without needing a lookup table.
-        int groupSize = bandCount / 3;
-        int start;
-        int end;
-        if (group == 0) {
-            start = 0;
-            end = groupSize;
-        }
-        else if (group == 1) {
-            start = groupSize;
-            end = groupSize * 2;
-        }
-        else {
-            start = groupSize * 2;
-            end = bandCount;
-        }
+        // Derive each group's boundaries from the band count itself, so the three groups
+        // always tile the band range exactly (disjoint and exhaustive) for any band count.
+        // The previous groupSize-based approach (groupSize = bandCount / 3, with treble
+        // taking whatever remained) misbehaved in two ways: for bandCount < 3 it collapsed
+        // to groupSize == 0, leaving bass and mid permanently silent while treble swallowed
+        // every band - so low-frequency energy was reported as treble. And for any band
+        // count it dumped the whole remainder into treble (32 bands split 10/10/12), where
+        // the boundaries here distribute it more evenly (32 splits 10/11/11). With fewer
+        // bands than groups, some groups necessarily stay empty - two bands cannot fill
+        // three groups - but every band that exists still lands in exactly one group.
+        int start = (int) ((long) bandCount * group / 3);
+        int end = (int) ((long) bandCount * (group + 1) / 3);
 
         if (start >= end) {
             return 0f;

@@ -268,6 +268,16 @@ public class VisualizationThread implements Runnable {
      */
     @Override
     public void run() {
+        // visFrame is set from the EDT before this thread is started, and nulled again when
+        // the visualization stops, so it can in principle be read as null here or mid-loop
+        // (the in-loop retry carries the same guard). A null frame means there is nothing to
+        // render into: refuse to start rather than dying with an uncaught NPE on the
+        // dereference below.
+        if (visFrame == null) {
+            logger.log(Level.WARNING, "No visualization frame available; animation thread exiting without rendering.");
+            return;
+        }
+
         running = true;
         hasWarnedOnFrameException = false;
         hasWarnedOnContentsLost = false;
@@ -355,10 +365,24 @@ public class VisualizationThread implements Runnable {
             long thisFrameCount = frameCount++;
 
             // MPLAY-55: there's a very intermittent and hard to reproduce NPE here where
-            //           the strategy can sometimes be null.
-            if (strategy == null) {
-                logger.log(Level.INFO, "MPLAY-55 NPE avoidance code triggered! No cause for alarm unless this message repeats.");
+            //           the strategy can sometimes be null. This retry fires at most once
+            //           per run(): a null strategy is either recovered here or the block
+            //           below stops the loop, so this message cannot repeat within one run.
+            if (strategy == null && visFrame != null) {
+                logger.log(Level.INFO, "MPLAY-55 NPE avoidance triggered (strategy was null); retrying once.");
                 strategy = visFrame.getBufferStrategy(); // try again, no idea why sometimes 1st time fails
+            }
+            if (strategy == null) {
+                // The retry above didn't produce a strategy (or there is no frame to ask).
+                // Dereferencing it would kill the thread with an uncaught NPE, so exit the
+                // loop gracefully here, the same way a disposed window is handled below.
+                // WARNING rather than FINE: this is the unexpected MPLAY-55 path, and at the
+                // default log level (INFO) a FINE message would be invisible - the user would
+                // just see a dead visualizer with no trace in the log. The loop breaks
+                // immediately, so this can fire at most once per run:
+                logger.log(Level.WARNING, "Buffer strategy still null after retry; stopping animation loop.");
+                stop();
+                break;
             }
 
             // Animate something.

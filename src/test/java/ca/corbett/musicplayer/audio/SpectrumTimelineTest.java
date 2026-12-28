@@ -124,12 +124,11 @@ class SpectrumTimelineTest {
 
     @Test
     void getBassMidTreble_withTrebleOnly_shouldReportTreble() {
-        // GIVEN a timeline with energy only in the top third. With 32 bands the groups are
-        // 10/10/12 (integer division leaves the remainder in treble), so the top group starts
-        // at band 20:
+        // GIVEN a timeline with energy only in the top third. With real thirds the groups are
+        // 10/11/11 (boundaries at 32/3 and 64/3), so the top group starts at band 21:
         SpectrumTimeline timeline = new SpectrumTimeline(BAND_COUNT, SAMPLE_RATE, FRAMES_PER_WINDOW);
         float[] bands = new float[BAND_COUNT];
-        for (int band = 2 * (BAND_COUNT / 3); band < BAND_COUNT; band++) {
+        for (int band = (2 * BAND_COUNT) / 3; band < BAND_COUNT; band++) {
             bands[band] = 1.0f;
         }
         timeline.addWindow(bands, 0f);
@@ -407,6 +406,116 @@ class SpectrumTimelineTest {
     }
 
     @Test
+    void getBassMidTreble_withThreeBands_shouldReportEachGroupSeparately() {
+        // GIVEN a timeline with exactly one band per group:
+        SpectrumTimeline timeline = new SpectrumTimeline(3, SAMPLE_RATE, FRAMES_PER_WINDOW);
+
+        // WHEN only the bass band is energized:
+        timeline.addWindow(new float[]{1.0f, 0f, 0f}, 0f);
+        assertEquals(1.0f, timeline.getBass(0), TOLERANCE);
+        assertEquals(0.0f, timeline.getMid(0), TOLERANCE);
+        assertEquals(0.0f, timeline.getTreble(0), TOLERANCE);
+
+        // WHEN only the mid band is energized:
+        SpectrumTimeline midOnly = new SpectrumTimeline(3, SAMPLE_RATE, FRAMES_PER_WINDOW);
+        midOnly.addWindow(new float[]{0f, 1.0f, 0f}, 0f);
+        assertEquals(0.0f, midOnly.getBass(0), TOLERANCE);
+        assertEquals(1.0f, midOnly.getMid(0), TOLERANCE);
+        assertEquals(0.0f, midOnly.getTreble(0), TOLERANCE);
+
+        // WHEN only the treble band is energized:
+        SpectrumTimeline trebleOnly = new SpectrumTimeline(3, SAMPLE_RATE, FRAMES_PER_WINDOW);
+        trebleOnly.addWindow(new float[]{0f, 0f, 1.0f}, 0f);
+        assertEquals(0.0f, trebleOnly.getBass(0), TOLERANCE);
+        assertEquals(0.0f, trebleOnly.getMid(0), TOLERANCE);
+        assertEquals(1.0f, trebleOnly.getTreble(0), TOLERANCE);
+    }
+
+    @Test
+    void getBassMidTreble_withTwoBands_shouldNotReportAllZeros() {
+        // GIVEN a two-band timeline. There is no third band to give bass, so bass necessarily
+        // stays empty, but the two existing bands must still be reported (previously the
+        // groupSize-based split reported zero for bass and mid, and lumped both bands into
+        // treble):
+        SpectrumTimeline timeline = new SpectrumTimeline(2, SAMPLE_RATE, FRAMES_PER_WINDOW);
+        timeline.addWindow(new float[]{1.0f, 0f}, 0f);
+
+        // WHEN and THEN the first band reads as mid and the second as treble:
+        assertEquals(0.0f, timeline.getBass(0), TOLERANCE);
+        assertEquals(1.0f, timeline.getMid(0), TOLERANCE);
+        assertEquals(0.0f, timeline.getTreble(0), TOLERANCE);
+
+        SpectrumTimeline secondOnly = new SpectrumTimeline(2, SAMPLE_RATE, FRAMES_PER_WINDOW);
+        secondOnly.addWindow(new float[]{0f, 1.0f}, 0f);
+        assertEquals(0.0f, secondOnly.getMid(0), TOLERANCE);
+        assertEquals(1.0f, secondOnly.getTreble(0), TOLERANCE);
+    }
+
+    @Test
+    void getBassMidTreble_forEveryBandCountFromOneTo64_shouldAssignEachBandToExactlyOneGroupInOrder() {
+        // GIVEN the property the three groups must satisfy for any band count: they tile the
+        // band range exactly, so every band belongs to exactly one group, and that group never
+        // moves backwards as the band index rises (bass before mid before treble):
+        for (int bandCount = 1; bandCount <= 64; bandCount++) {
+            SpectrumTimeline timeline = new SpectrumTimeline(bandCount, SAMPLE_RATE, FRAMES_PER_WINDOW);
+            int previousGroup = -1;
+            for (int band = 0; band < bandCount; band++) {
+                // WHEN only a single band is energized:
+                timeline.reset();
+                float[] bands = new float[bandCount];
+                bands[band] = 1.0f;
+                timeline.addWindow(bands, 0f);
+
+                // THEN exactly one group must report that energy - the one containing this
+                // band, at the band's full scale divided by the group's size, since each group
+                // reports a mean. Zero reporting groups would mean the band fell through the
+                // tiling entirely; two would mean it was claimed twice:
+                float bass = timeline.getBass(0);
+                float mid = timeline.getMid(0);
+                float treble = timeline.getTreble(0);
+                int reportingGroups = (bass > TOLERANCE ? 1 : 0)
+                                    + (mid > TOLERANCE ? 1 : 0)
+                                    + (treble > TOLERANCE ? 1 : 0);
+                assertEquals(1, reportingGroups,
+                             "bandCount=" + bandCount + ", band=" + band +
+                             " should land in exactly one group, but got bass=" + bass +
+                             ", mid=" + mid + ", treble=" + treble);
+
+                // AND the reporting group must be at or after the previous band's group:
+                int group = (bass > TOLERANCE) ? 0 : ((mid > TOLERANCE) ? 1 : 2);
+                assertTrue(group >= previousGroup,
+                           "bandCount=" + bandCount + ": group moved backwards at band=" + band +
+                           " (from " + previousGroup + " to " + group + ")");
+                previousGroup = group;
+            }
+        }
+    }
+
+    @Test
+    void getBassMidTreble_withThirtyTwoBands_shouldSplitTenElevenEleven() {
+        // GIVEN a timeline with the production band count of 32, which under real thirds splits
+        // 10/11/11 rather than the old integer-division 10/10/12:
+        SpectrumTimeline timeline = new SpectrumTimeline(32, SAMPLE_RATE, FRAMES_PER_WINDOW);
+
+        // WHEN and THEN a single energized band at each side of both boundaries is seen by
+        // exactly the group it belongs to (boundaries at bands 10 and 21):
+        assertSingleBandReadsAsGroup(timeline, 9, 0);  // last bass band
+        assertSingleBandReadsAsGroup(timeline, 10, 1); // first mid band
+        assertSingleBandReadsAsGroup(timeline, 20, 1); // last mid band
+        assertSingleBandReadsAsGroup(timeline, 21, 2); // first treble band
+    }
+
+    @Test
+    void constructor_withNonFiniteSampleRate_shouldThrowIllegalArgumentException() {
+        // GIVEN sample rates that are NaN or infinite, which slip past a plain <= 0 check
+        // (NaN comparisons are always false, and +Infinity is not <= 0):
+        // WHEN and THEN construction should be rejected rather than poisoning position mapping:
+        assertThrows(IllegalArgumentException.class, () -> new SpectrumTimeline(BAND_COUNT, Float.NaN, FRAMES_PER_WINDOW));
+        assertThrows(IllegalArgumentException.class, () -> new SpectrumTimeline(BAND_COUNT, Float.POSITIVE_INFINITY, FRAMES_PER_WINDOW));
+        assertThrows(IllegalArgumentException.class, () -> new SpectrumTimeline(BAND_COUNT, Float.NEGATIVE_INFINITY, FRAMES_PER_WINDOW));
+    }
+
+    @Test
     void addWindowAndRead_concurrently_shouldNeverThrowOrLeaveValuesOutOfRange() throws InterruptedException {
         // GIVEN a timeline being appended to by one decode thread while render threads read it:
         SpectrumTimeline timeline = new SpectrumTimeline(BAND_COUNT, SAMPLE_RATE, FRAMES_PER_WINDOW, 100_000);
@@ -513,5 +622,34 @@ class SpectrumTimelineTest {
             bands[i] = value;
         }
         return bands;
+    }
+
+    /**
+     * Energizes a single band in the given timeline and asserts that exactly the expected
+     * group (0 = bass, 1 = mid, 2 = treble) reports energy, with the other two at zero.
+     * The reporting group's value is the band's full scale divided by the group's size (each
+     * group reports a mean), so only its non-zero-ness is checked here.
+     */
+    private void assertSingleBandReadsAsGroup(SpectrumTimeline timeline, int band, int expectedGroup) {
+        // GIVEN a window with only the given band energized:
+        timeline.reset();
+        float[] bands = new float[timeline.getBandCount()];
+        bands[band] = 1.0f;
+        timeline.addWindow(bands, 0f);
+
+        // WHEN we read the three groups:
+        float[] groups = {timeline.getBass(0), timeline.getMid(0), timeline.getTreble(0)};
+
+        // THEN exactly the expected group reports energy and the other two report zero:
+        for (int group = 0; group < groups.length; group++) {
+            if (group == expectedGroup) {
+                assertTrue(groups[group] > TOLERANCE,
+                           "group " + group + " should report energy for band " + band);
+            }
+            else {
+                assertEquals(0.0f, groups[group], TOLERANCE,
+                             "group " + group + " should not see band " + band);
+            }
+        }
     }
 }
