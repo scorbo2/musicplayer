@@ -17,6 +17,7 @@ import java.util.Arrays;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -167,6 +168,47 @@ class AudioAnalysisWiringTest {
     // Helpers
     // -----------------------------------------------------------------------
 
+    @Test
+    void visualizerContext_builtFromOneSnapshot_shouldCarryThatSnapshotsViewsAndGeneration() throws IOException {
+        // GIVEN a decoded track published as a single visualizer snapshot, exactly as
+        //      AudioPanel.setAudioDataInternal() publishes it:
+        AudioData track = decodeTrack(440f);
+        VisualizerData snapshot = new VisualizerData(
+            new SpectrumAudioAnalysis(track.getSpectrumTimeline()),
+            new WaveformPeaksAccess(track.getWaveformPeaks()));
+
+        // WHEN a frame context is built from that one snapshot, as VisualizationThread does,
+        // THEN the context must carry that snapshot's own audio view, waveform view and
+        //      generation - the three travel together, so a frame cannot mix two tracks:
+        VisualizerContext context = newContext(snapshot);
+        assertSame(snapshot.getAudio(), context.getAudio(),
+                   "The context's audio view must be the snapshot's audio view");
+        assertSame(snapshot.getWaveform(), context.getWaveform(),
+                   "The context's waveform view must be the snapshot's waveform view");
+        assertEquals(snapshot.getGeneration(), context.getGeneration(),
+                     "The context's generation must identify the snapshot it came from");
+    }
+
+    @Test
+    void visualizerData_publishedPerTrack_shouldCarryStrictlyIncreasingGenerations() throws IOException {
+        // GIVEN two tracks published one after the other, plus the neutral snapshot AudioPanel
+        //      publishes when the panel is cleared:
+        AudioData firstTrack = decodeTrack(440f);
+        VisualizerData first = new VisualizerData(new SpectrumAudioAnalysis(firstTrack.getSpectrumTimeline()),
+                                                  new WaveformPeaksAccess(firstTrack.getWaveformPeaks()));
+        AudioData secondTrack = decodeTrack(880f);
+        VisualizerData second = new VisualizerData(new SpectrumAudioAnalysis(secondTrack.getSpectrumTimeline()),
+                                                   new WaveformPeaksAccess(secondTrack.getWaveformPeaks()));
+        VisualizerData cleared = VisualizerData.neutral();
+
+        // THEN every later publication must report a larger generation than the one before it -
+        //      including the clear, which is a track change from a visualizer's point of view:
+        assertTrue(second.getGeneration() > first.getGeneration(),
+                   "A newer track must carry a larger generation so visualizers can reset");
+        assertTrue(cleared.getGeneration() > second.getGeneration(),
+                   "Clearing the panel must also bump the generation");
+    }
+
     /**
      * Builds a context around the given views, using headless-safe graphics (a plain
      * BufferedImage's Graphics2D). The graphicsConfiguration is null here on purpose - it is the
@@ -176,7 +218,24 @@ class AudioAnalysisWiringTest {
     private static VisualizerContext newContext(AudioAnalysis audio, WaveformAccess waveform) {
         Graphics2D graphics = new BufferedImage(320, 240, BufferedImage.TYPE_INT_RGB).createGraphics();
         VisualizationTrackInfo trackInfo = new VisualizationTrackInfo.Builder().title("Wiring Test Track").build();
-        return new VisualizerContext(graphics, trackInfo, audio, waveform,
+        return newContext(new VisualizerData(audio, waveform), graphics, trackInfo);
+    }
+
+    /**
+     * Builds a context the way the render loop does: by pulling audio, waveform and generation out
+     * of one {@link VisualizerData} snapshot, rather than from three separate sources.
+     */
+    private static VisualizerContext newContext(VisualizerData data) {
+        Graphics2D graphics = new BufferedImage(320, 240, BufferedImage.TYPE_INT_RGB).createGraphics();
+        VisualizationTrackInfo trackInfo = new VisualizationTrackInfo.Builder().title("Wiring Test Track").build();
+        return newContext(data, graphics, trackInfo);
+    }
+
+    private static VisualizerContext newContext(VisualizerData data,
+                                                Graphics2D graphics,
+                                                VisualizationTrackInfo trackInfo) {
+        return new VisualizerContext(graphics, trackInfo,
+                                     data.getAudio(), data.getWaveform(), data.getGeneration(),
                                      null, System.nanoTime(), 0.025, 0L, 320, 240);
     }
 

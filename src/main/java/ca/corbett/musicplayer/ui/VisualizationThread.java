@@ -418,15 +418,18 @@ public class VisualizationThread implements Runnable {
                     // Issue #131: the render loop now hands the visualizer a per-frame context
                     // carrying everything it might need (audio analysis, waveform view, graphics
                     // configuration, timing) instead of a bare (Graphics2D, trackInfo) pair.
-                    // The audio/waveform views are pulled from the AudioPanel each frame - two
-                    // cheap volatile reads, no allocation - so a track change is picked up on
-                    // the very next frame:
-                    AudioPanel audioPanel = AudioPanel.getInstance();
+                    // Issue #133: the audio and waveform views arrive as ONE immutable snapshot
+                    // behind ONE volatile read, so a frame can no longer pair this track's spectrum
+                    // with the previous track's waveform - which the previous two-reads-per-frame
+                    // shape allowed for as long as a track change raced the render. Still one cheap
+                    // volatile read per frame, so a track change is picked up on the very next one:
+                    VisualizerData visualizerData = AudioPanel.getInstance().getVisualizerData();
                     VisualizerContext context = new VisualizerContext(
                         g,
                         snapshot,
-                        audioPanel.getAudioAnalysis(),
-                        audioPanel.getWaveformAccess(),
+                        visualizerData.getAudio(),
+                        visualizerData.getWaveform(),
+                        visualizerData.getGeneration(),
                         g.getDeviceConfiguration(),
                         frameStartTimeNanos,
                         deltaTimeSeconds,

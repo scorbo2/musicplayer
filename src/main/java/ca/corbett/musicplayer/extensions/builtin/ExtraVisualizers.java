@@ -395,12 +395,24 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
             }
         }
 
-        private File sourceFile;
+        // Cross-thread reference fields. The render loop, the image loader thread (setImageData/
+        // reset/publishPlaceholder) and the EDT (initialize) all touch these, and this class
+        // holds no locks, so each is individually volatile. Without it the render loop may keep
+        // observing a stale reference forever - most visibly, continuing to draw the full-size
+        // image that setImageData() just replaced with the placeholder after a rejected scroller
+        // handoff, because the only other publication point (isLoadInProgress below) is read
+        // later in renderFrame() than image itself. The plain width/height/oversizeHandling
+        // fields stay plain deliberately: a stale read of those costs at most one cosmetically
+        // wrong frame, never a missed publication of the image itself.
+        private volatile File sourceFile;
         int width;
         int height;
         private OversizeHandling oversizeHandling;
-        BufferedImage image;
-        private ImageScroller imageScroller;
+        volatile BufferedImage image;
+        // Assigned once on the EDT by initialize(), then read by the loader thread in
+        // setImageData() and by the render loop; volatile makes that read correct without
+        // relying on an undocumented happens-before chain through the loader's Thread.start():
+        private volatile ImageScroller imageScroller;
         // Issue #135: this flag's entire lifecycle belongs to asyncImageLoad()/loadAndPublish():
         // it is set when the loader thread starts and cleared in that thread's finally block,
         // unconditionally. Never clear it anywhere else - a flag stuck at true permanently
@@ -414,8 +426,8 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
         // from reset(), which the image loader thread (setImageData) and the EDT (initialize/
         // stop via setTrackInfo) can invoke. Those cross-thread invalidations are
         // unsynchronized and best-effort: worst case is a harmless double flush and one
-        // wasted rebuild. This matches the pre-existing unsynchronized pattern of the
-        // image field itself, so we're not making anything worse:
+        // wasted rebuild. Unlike the volatile image/sourceFile/imageScroller references
+        // above, none of these carries a publication guarantee, and none needs one:
         private BufferedImage renderCacheImage;
         private BufferedImage renderCacheSource; // identity of the source the cache was built from
         private int renderCacheWidth;            // window width the cache was built for
@@ -769,12 +781,17 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
         }
 
         /**
-         * Issue #135: the entire body of the image loader thread. Two guarantees live here:
+         * Issue #135: the entire body of the image loader thread. Three guarantees live here:
          * <ol>
          * <li>{@link #loadImageWithFallback(File)} never throws for any Exception-family
          * failure - corrupt files, unchecked decoder exceptions, and out-of-bounds aspect
-         * ratios all degrade to the tiny placeholder image - so the only thing that can
-         * still fail below is the handoff to the {@link ImageScroller} itself.</li>
+         * ratios all degrade to the tiny placeholder image.</li>
+         * <li>Neither can this thread die from the handoff into {@link ImageScroller}. That
+         * handoff is the only Exception-family failure left below, and it is answered with
+         * {@link #publishPlaceholder()} rather than allowed to escape: an uncaught throw there
+         * leaves the scroller holding the old image while {@code this.image} already points at
+         * the new one, and the thread that was supposed to reconcile them is a dead "AlbumArt
+         * image loader" in the log.</li>
          * <li>The finally block clears {@code isLoadInProgress} unconditionally, even if the
          * JVM throws an {@link Error} (e.g. OOM while allocating a legitimately enormous
          * image). That flag used to be cleared only inside {@link #setImageData(BufferedImage)},
@@ -790,8 +807,37 @@ public class ExtraVisualizers extends MusicPlayerExtension implements UIReloadab
             try {
                 setImageData(loadImageWithFallback(imageFile));
             }
+            catch (RuntimeException re) {
+                // The load itself has already absorbed everything it can, so this is the scroller
+                // handoff. Log the offender and fall back, rather than leaving a half-published
+                // image pair for renderFrame() to draw:
+                logger.warning("AlbumArtVisualizer: loaded track image " + imageFile
+                               + " but could not hand it to the image scroller: " + re);
+                publishPlaceholder();
+            }
             finally {
                 isLoadInProgress = false;
+            }
+        }
+
+        /**
+         * Last-resort publish path, used when handing a real image to the {@link ImageScroller}
+         * threw. Publishing the placeholder leaves the visualizer in a defined state instead of an
+         * inconsistent one: renderFrame() ignores images under 5x5, so this track renders the plain
+         * background, and - same reason {@link #loadImageWithFallback(File)} uses it - a non-null
+         * image means the loader is not re-invoked every single frame.
+         */
+        private void publishPlaceholder() {
+            try {
+                setImageData(createPlaceholderImage());
+            }
+            catch (RuntimeException re) {
+                // A 2x2 image cannot plausibly upset a scroller, so reaching here means the
+                // scroller itself is the problem, not the image. There is no sensible fourth
+                // fallback - log it and let the render loop carry on with whatever the scroller
+                // currently holds:
+                logger.warning("AlbumArtVisualizer: the placeholder image was rejected too;"
+                    + " this track will render without artwork: " + re);
             }
         }
 

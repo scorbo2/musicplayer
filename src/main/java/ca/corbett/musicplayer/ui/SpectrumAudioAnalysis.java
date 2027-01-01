@@ -21,7 +21,18 @@ import java.util.function.LongSupplier;
  * fields, a render thread could read a new position alongside a stale state (or vice versa) and
  * render a frame that never existed. This class therefore publishes a single immutable
  * {@link Anchor} through one volatile reference - the same approach Issue #107 took to fix the data
- * races in {@link VisualizationTrackInfo}. Readers grab the reference once and work from it.
+ * races in {@link VisualizationTrackInfo}. Readers grab the reference once and work from it, which
+ * means every read here begins with exactly one {@code Anchor snapshot = anchor;} and derives both
+ * availability and position from that snapshot. Reading the field twice is not a harmless second
+ * load: a stop/pause/seek can publish a new anchor in between, pairing a spectrum read taken off
+ * the old timeline with availability decided from the new one. Since these methods are called once
+ * per band per frame, the snapshot is a plain local - no allocation, no lock.
+ *
+ * <h2>Why the read methods are spelled out instead of sharing a helper</h2>
+ * A functional "read this band" parameter would collapse getLevel/getBass/getMid/getTreble into a
+ * single method, but a bound method reference against a null timeline throws at the call site -
+ * before any availability check can run - and boxing the float result would reintroduce exactly the
+ * per-frame allocation Issue #136 exists to remove. Four three-line methods it is.
  *
  * <h2>Why the mutators are synchronized</h2>
  * The single volatile reference makes reads tear-free, but a read-modify-write on it is not atomic
@@ -135,11 +146,7 @@ public class SpectrumAudioAnalysis implements AudioAnalysis {
 
     @Override
     public boolean isAvailable() {
-        // Stopped playback is deliberately "unavailable": the timeline may still hold data from
-        // before the stop, but rendering it would imply audio is flowing when it is not.
-        return anchor.state() != PlaybackState.STOPPED
-            && timeline != null
-            && timeline.getWindowCount() > 0;
+        return isAvailable(anchor);
     }
 
     @Override
@@ -147,12 +154,13 @@ public class SpectrumAudioAnalysis implements AudioAnalysis {
         if (dest == null) {
             return;
         }
-        if (!isAvailable()) {
+        Anchor snapshot = anchor;
+        if (!isAvailable(snapshot)) {
             // Defined silent frame: zero everything rather than leaving stale values behind.
             Arrays.fill(dest, 0f);
             return;
         }
-        timeline.getSpectrum(dest, interpolatedPosition(anchor));
+        timeline.getSpectrum(dest, interpolatedPosition(snapshot));
     }
 
     @Override
@@ -163,22 +171,26 @@ public class SpectrumAudioAnalysis implements AudioAnalysis {
 
     @Override
     public float getLevel() {
-        return isAvailable() ? timeline.getLevel(interpolatedPosition(anchor)) : 0f;
+        Anchor snapshot = anchor;
+        return isAvailable(snapshot) ? timeline.getLevel(interpolatedPosition(snapshot)) : 0f;
     }
 
     @Override
     public float getBass() {
-        return isAvailable() ? timeline.getBass(interpolatedPosition(anchor)) : 0f;
+        Anchor snapshot = anchor;
+        return isAvailable(snapshot) ? timeline.getBass(interpolatedPosition(snapshot)) : 0f;
     }
 
     @Override
     public float getMid() {
-        return isAvailable() ? timeline.getMid(interpolatedPosition(anchor)) : 0f;
+        Anchor snapshot = anchor;
+        return isAvailable(snapshot) ? timeline.getMid(interpolatedPosition(snapshot)) : 0f;
     }
 
     @Override
     public float getTreble() {
-        return isAvailable() ? timeline.getTreble(interpolatedPosition(anchor)) : 0f;
+        Anchor snapshot = anchor;
+        return isAvailable(snapshot) ? timeline.getTreble(interpolatedPosition(snapshot)) : 0f;
     }
 
     @Override
@@ -194,6 +206,18 @@ public class SpectrumAudioAnalysis implements AudioAnalysis {
     // -----------------------------------------------------------------------
     // Internals
     // -----------------------------------------------------------------------
+
+    /**
+     * Availability decided from a caller-supplied snapshot, so callers that also need a position
+     * can be certain the two came from the same instant. See the class comment.
+     */
+    private boolean isAvailable(Anchor snapshot) {
+        // Stopped playback is deliberately "unavailable": the timeline may still hold data from
+        // before the stop, but rendering it would imply audio is flowing when it is not.
+        return snapshot.state() != PlaybackState.STOPPED
+               && timeline != null
+               && timeline.getWindowCount() > 0;
+    }
 
     /**
      * Advances the anchor's position by the elapsed monotonic time, but only while playing.

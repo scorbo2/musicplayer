@@ -30,8 +30,8 @@ class VisualizerContextTest {
 
     @Test
     void constructor_withAllFields_shouldExposeEveryFieldThroughGetters() {
-        // GIVEN graphics, a track snapshot, analysis/waveform views, a graphics configuration,
-        // and a full set of frame timing values:
+        // GIVEN graphics, a track snapshot, analysis/waveform views, a snapshot generation, a
+        // graphics configuration, and a full set of frame timing values:
         Graphics2D graphics = new BufferedImage(640, 480, BufferedImage.TYPE_INT_RGB).createGraphics();
         VisualizationTrackInfo trackInfo = new VisualizationTrackInfo.Builder()
             .title("Test Track")
@@ -39,6 +39,7 @@ class VisualizerContextTest {
             .build();
         AudioAnalysis audio = new SpectrumAudioAnalysis(null);
         WaveformAccess waveform = new WaveformPeaksAccess(null);
+        long generation = 7L;
         GraphicsConfiguration configuration = new StubGraphicsConfiguration();
         long frameTimeNanos = 123_456_789L;
         double deltaTimeSeconds = 0.025;
@@ -46,14 +47,15 @@ class VisualizerContextTest {
 
         // WHEN we build a context from them:
         VisualizerContext context = new VisualizerContext(graphics, trackInfo, audio, waveform,
-                                                          configuration, frameTimeNanos, deltaTimeSeconds,
-                                                          frameCount, 1920, 1080);
+                                                          generation, configuration, frameTimeNanos,
+                                                          deltaTimeSeconds, frameCount, 1920, 1080);
 
         // THEN every getter should hand back exactly what went in:
         assertSame(graphics, context.getGraphics());
         assertSame(trackInfo, context.getTrackInfo());
         assertSame(audio, context.getAudio());
         assertSame(waveform, context.getWaveform());
+        assertEquals(generation, context.getGeneration());
         assertSame(configuration, context.getGraphicsConfiguration());
         assertEquals(frameTimeNanos, context.getFrameTimeNanos());
         assertEquals(deltaTimeSeconds, context.getDeltaTimeSeconds());
@@ -72,7 +74,7 @@ class VisualizerContextTest {
         VisualizerContext context = new VisualizerContext(graphics, null,
                                                           new SpectrumAudioAnalysis(null),
                                                           new WaveformPeaksAccess(null),
-                                                          null, 0L, 0.0, 0L, 8, 8);
+                                                          1L, null, 0L, 0.0, 0L, 8, 8);
 
         // THEN the nullable fields should report null rather than throwing:
         assertNull(context.getTrackInfo());
@@ -92,7 +94,7 @@ class VisualizerContextTest {
         assertThrows(NullPointerException.class, () -> new VisualizerContext(null, null,
                                                                               new SpectrumAudioAnalysis(null),
                                                                               new WaveformPeaksAccess(null),
-                                                                              null, 0L, 0.0, 0L, 8, 8));
+                                                                              1L, null, 0L, 0.0, 0L, 8, 8));
     }
 
     @Test
@@ -106,11 +108,11 @@ class VisualizerContextTest {
         // visualizers never have to null-check them:
         assertThrows(NullPointerException.class, () -> new VisualizerContext(graphics, null, null,
                                                                               new WaveformPeaksAccess(null),
-                                                                              null, 0L, 0.0, 0L, 8, 8));
+                                                                              1L, null, 0L, 0.0, 0L, 8, 8));
 
         // AND the same should hold for a null waveform view:
         assertThrows(NullPointerException.class, () -> new VisualizerContext(graphics, null, audio, null,
-                                                                              null, 0L, 0.0, 0L, 8, 8));
+                                                                              1L, null, 0L, 0.0, 0L, 8, 8));
     }
 
     /**

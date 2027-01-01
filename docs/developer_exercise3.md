@@ -39,6 +39,7 @@ an immutable, per-frame bundle of everything a visualizer might need:
 | `getTrackInfo()` | An immutable snapshot of the current track, or `null` if nothing is playing. |
 | `getAudio()` | Live audio analysis of the current track (see below). Never null. |
 | `getWaveform()` | Read-only view of the track's waveform peaks. Never null. |
+| `getGeneration()` | Identifies the track the audio and waveform views belong to. Changes when the track changes (or is cleared). |
 | `getGraphicsConfiguration()` | The configuration owning the render surface - use it for offscreen images (may be null; tolerate it). |
 | `getDeltaTimeSeconds()` | Seconds elapsed since the previous frame. Use it for all motion (see below). |
 | `getFrameTimeNanos()` / `getFrameCount()` | Monotonic timestamp and zero-based frame index. |
@@ -51,6 +52,32 @@ Two rules of the road:
    current. (`SpectrumBarsVisualizer` ignores the `initialize()` dimensions entirely for this reason.)
 2. **Don't retain the context.** It is frame-scoped and its graphics are not thread-safe. Use it within the
    `renderFrame()` call and let it go.
+3. **Reset per-track state when `getGeneration()` changes.** If your visualizer accumulates anything across
+   frames - a scroll offset, a smoothing buffer, a particle system, a rotation angle - that state belongs to
+   the track you were rendering a moment ago, not the one that just started. Compare the generation against the
+   last one you saw and clear your accumulators when it moves:
+
+```java
+private long lastGeneration = -1L;
+
+@Override
+public void renderFrame(VisualizerContext context) {
+    if (context.getGeneration() != lastGeneration) {
+        lastGeneration = context.getGeneration();
+        smoothedException.flush();   // start the new track from a clean slate
+        rotationDegrees = 0f;
+    }
+    // ... render this frame ...
+}
+```
+
+Generations come from a process-wide counter, so treat them as "newer is larger" - never as a track number or
+an index into anything. You do not need this check if your visualizer is stateless and renders each frame
+purely from the current values (`SpectrumBarsVisualizer` is).
+
+Audio, waveform and generation arrive as one immutable snapshot (`VisualizerData`), published to the render
+loop through a single reference. That is why a frame can never show this track's spectrum behind the previous
+track's waveform - the views in one context are guaranteed to describe the same track.
 
 Why does the legacy `renderFrame(Graphics2D, VisualizationTrackInfo)` still exist? Because extensions are
 downloaded dynamically at runtime: changing the old signature would orphan every 4.x jar in the wild. The

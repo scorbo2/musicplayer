@@ -23,6 +23,12 @@ import java.util.Objects;
  * is needed, but the {@link Graphics2D} and {@link AudioAnalysis} it carries are <em>not</em>
  * thread-safe: do not stash a context (or its graphics) and use it from another thread.
  *
+ * <h2>Why audio, waveform and generation travel together</h2>
+ * They are copied out of a single {@link VisualizerData} snapshot that the render loop reads once
+ * per frame. That is what makes it impossible for one frame to draw this track's spectrum behind
+ * the previous track's waveform - two independent volatile reads from {@link AudioPanel} allowed
+ * precisely that. Use {@link #getGeneration()} if you need to notice the track change yourself.
+ *
  * @author scorbo2
  * @since 2026-12-20
  */
@@ -32,6 +38,7 @@ public final class VisualizerContext {
     private final VisualizationTrackInfo trackInfo;
     private final AudioAnalysis audio;
     private final WaveformAccess waveform;
+    private final long generation;
     private final GraphicsConfiguration graphicsConfiguration;
     private final long frameTimeNanos;
     private final double deltaTimeSeconds;
@@ -52,6 +59,11 @@ public final class VisualizerContext {
      *                            values rather than being absent.
      * @param waveform            The waveform view for the current track. Must not be null, for
      *                            the same reason as {@code audio}.
+     * @param generation          The generation of the {@link VisualizerData} snapshot that
+     *                            {@code audio} and {@code waveform} came from. It changes when the
+     *                            track changes (or when playback is cleared), so a visualizer can
+     *                            notice and reset per-track animation state. Two contexts sharing a
+     *                            generation are guaranteed to carry the same track's data.
      * @param graphicsConfiguration The configuration owning the render surface, so visualizers can
      *                            create compatible offscreen images (design doc §4.3). May be null
      *                            on surfaces that don't expose one; visualizers must tolerate it.
@@ -72,6 +84,7 @@ public final class VisualizerContext {
                              VisualizationTrackInfo trackInfo,
                              AudioAnalysis audio,
                              WaveformAccess waveform,
+                             long generation,
                              GraphicsConfiguration graphicsConfiguration,
                              long frameTimeNanos,
                              double deltaTimeSeconds,
@@ -82,6 +95,7 @@ public final class VisualizerContext {
         this.trackInfo = trackInfo;
         this.audio = Objects.requireNonNull(audio, "audio must not be null");
         this.waveform = Objects.requireNonNull(waveform, "waveform must not be null");
+        this.generation = generation;
         this.graphicsConfiguration = graphicsConfiguration;
         this.frameTimeNanos = frameTimeNanos;
         this.deltaTimeSeconds = deltaTimeSeconds;
@@ -124,6 +138,29 @@ public final class VisualizerContext {
      */
     public WaveformAccess getWaveform() {
         return waveform;
+    }
+
+    /**
+     * Returns the generation of the {@link VisualizerData} snapshot this frame's audio and waveform
+     * views came from. It changes whenever the loaded track changes (or is cleared), so a visualizer
+     * holding per-track state - a scroller offset, a smoothing buffer, a particle system - can reset
+     * it as soon as this value differs from the previous frame's, rather than animating the new
+     * track with the old track's momentum:
+     * <pre>{@code
+     * @Override
+     * public void renderFrame(VisualizerContext context) {
+     *     if (context.getGeneration() != lastGeneration) {
+     *         lastGeneration = context.getGeneration();
+     *         resetAccumulators();
+     *     }
+     *     // ... render ...
+     * }
+     * }</pre>
+     * Values come from a process-wide counter, so treat them as "newer is larger" - never as a track
+     * number or an index into anything.
+     */
+    public long getGeneration() {
+        return generation;
     }
 
     /**

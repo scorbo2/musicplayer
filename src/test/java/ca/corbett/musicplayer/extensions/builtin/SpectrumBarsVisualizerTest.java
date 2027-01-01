@@ -142,6 +142,7 @@ class SpectrumBarsVisualizerTest {
                                      null, // trackInfo
                                      audio,
                                      new WaveformPeaksAccess(null),
+                                     0L, // generation: these tests render single frames
                                      null, // graphicsConfiguration
                                      System.nanoTime(),
                                      0.025, // one nominal HIGH-pacing frame

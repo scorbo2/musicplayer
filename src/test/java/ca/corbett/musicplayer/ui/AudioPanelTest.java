@@ -12,16 +12,22 @@ import java.io.File;
 import java.io.IOException;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Covers the staleness decision that gates settings-driven waveform regeneration (Issue #123).
+ * Covers the two pure decisions {@link AudioPanel} makes about stale or driveable data.
  * <p>
  * {@link AudioPanel#isRenderStillCurrent} is the single source of truth for "has anything
- * superseded this render?", and it is deliberately a pure function so it can be exercised here
- * without constructing an {@link AudioPanel} (whose constructor pulls in the whole Swing UI and
- * {@code AppConfig}) or touching the real rasterizer. The async delivery, coalescing and EDT
- * callback behaviour that this predicate feeds into are covered by {@link WaveformRendererTest}.
+ * superseded this render?", and {@link AudioPanel#driveableAnalysisOf} is the single source of
+ * truth for "can this panel drive the analysis inside this snapshot?". Both are deliberately pure
+ * static functions so they can be exercised here without constructing an {@link AudioPanel} (whose
+ * constructor pulls in the whole Swing UI and {@code AppConfig}) or touching the real rasterizer.
+ * The async delivery, coalescing and EDT callback behaviour that the first predicate feeds into are
+ * covered by {@link WaveformRendererTest}; the publication of the snapshots the second one reads is
+ * covered by {@link AudioAnalysisWiringTest}.
  * </p>
  *
  * @author scorbo2
@@ -115,8 +121,99 @@ class AudioPanelTest {
     }
 
     // -----------------------------------------------------------------------
+    // driveableAnalysisOf: the panel's playback-side handle on the published snapshot
+    // -----------------------------------------------------------------------
+
+    @Test
+    void driveableAnalysisOf_withPanelPublishedSnapshot_shouldReturnThatSameAnalysis() {
+        // GIVEN a snapshot published the way setAudioDataInternal() publishes one:
+        SpectrumAudioAnalysis analysis = new SpectrumAudioAnalysis(null);
+        VisualizerData data = new VisualizerData(analysis, new WaveformPeaksAccess(null));
+
+        // WHEN we ask which analysis the panel should drive for it,
+        // THEN we should get the very instance the snapshot carries, so position ticks and state
+        //      transitions reach the object visualizers are reading:
+        assertSame(analysis, AudioPanel.driveableAnalysisOf(data));
+    }
+
+    @Test
+    void driveableAnalysisOf_withNeutralSnapshot_shouldReturnItsNeutralAnalysis() {
+        // GIVEN the snapshot published before any track is loaded, or after a clear:
+        VisualizerData data = VisualizerData.neutral();
+
+        // WHEN we ask what to drive, THEN we should get its neutral analysis rather than null -
+        //      stop() and pause() still need somewhere to record their state transitions:
+        assertNotNull(AudioPanel.driveableAnalysisOf(data),
+                      "The neutral snapshot's analysis must still be driveable");
+    }
+
+    @Test
+    void driveableAnalysisOf_withForeignAudioAnalysisImplementation_shouldReturnNullInsteadOfThrowing() {
+        // GIVEN a snapshot carrying an AudioAnalysis implementation this panel does not own - the
+        //      shape a future live-tap analysis (design doc §9) would take:
+        VisualizerData data = new VisualizerData(new ForeignAudioAnalysis(), new WaveformPeaksAccess(null));
+
+        // WHEN we ask what to drive, THEN we must be handed null rather than a ClassCastException
+        //      escaping into the playback path: a skipped position tick with a log line is the
+        //      better failure mode, because the alternative is an exception on the audio thread
+        //      every 250 ms for the rest of the session:
+        assertNull(AudioPanel.driveableAnalysisOf(data),
+                   "An analysis the panel cannot drive must be reported as undriveable, not thrown");
+    }
+
+    // -----------------------------------------------------------------------
     // Helpers
     // -----------------------------------------------------------------------
+
+    /**
+     * An {@link AudioAnalysis} that is not a {@link SpectrumAudioAnalysis}, standing in for any
+     * future implementation the panel might publish but could not drive.
+     */
+    private static class ForeignAudioAnalysis implements AudioAnalysis {
+        @Override
+        public boolean isAvailable() {
+            return false;
+        }
+
+        @Override
+        public void getSpectrum(float[] dest) {
+        }
+
+        @Override
+        public int getBandCount() {
+            return 0;
+        }
+
+        @Override
+        public float getLevel() {
+            return 0f;
+        }
+
+        @Override
+        public float getBass() {
+            return 0f;
+        }
+
+        @Override
+        public float getMid() {
+            return 0f;
+        }
+
+        @Override
+        public float getTreble() {
+            return 0f;
+        }
+
+        @Override
+        public long getPositionMillis() {
+            return 0L;
+        }
+
+        @Override
+        public PlaybackState getPlaybackState() {
+            return PlaybackState.STOPPED;
+        }
+    }
 
     /**
      * Builds a distinct {@link AudioData} for reference-identity comparisons. The predicate only

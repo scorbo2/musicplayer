@@ -153,6 +153,7 @@ class VisualizerContractTest {
         return new VisualizerContext(graphics, trackInfo,
                                      new SpectrumAudioAnalysis(null),
                                      new WaveformPeaksAccess(null),
+                                     0L, // generation: these tests never compare two frames
                                      null, 0L, 0.025, 0L, 320, 240);
     }
 

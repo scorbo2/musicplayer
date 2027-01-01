@@ -89,8 +89,9 @@ A note on that `renderFrame` situation, because it is the one place this contrac
 are downloaded dynamically at runtime, so changing the signature of an existing method would orphan every
 installed extension jar on upgrade. MusicPlayer 5.0 solved this with a context object (Issue #131). New
 visualizers override `renderFrame(VisualizerContext)`, which carries the graphics, the track info, the current
-time's audio analysis (`getAudio()`), the waveform view (`getWaveform()`), the owning graphics configuration,
-and per-frame timing (including delta time, so your animation speed doesn't depend on the achieved frame rate).
+time's audio analysis (`getAudio()`), the waveform view (`getWaveform()`), the track generation
+(`getGeneration()`), the owning graphics configuration, and per-frame timing (including delta time, so your
+animation speed doesn't depend on the achieved frame rate).
 The default implementation of the new method delegates to the old two-argument one, so 4.x extensions - which all
 override the legacy method - keep working untouched. The legacy method is deprecated but not going anywhere.
 

@@ -48,13 +48,17 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * directly: after every failure path, {@code isLoadInProgress} must be false again.</li>
  * </ul>
  * <p>
- * One honest gap: the {@code catch (RuntimeException)} branch in the loader (unchecked decoder
- * exceptions from third-party ImageIO SPI codecs) can't be triggered with the JDK's built-in
+ * One honest gap: the {@code catch (RuntimeException)} branch <em>inside the loader</em> (unchecked
+ * decoder exceptions from third-party ImageIO SPI codecs) can't be triggered with the JDK's built-in
  * decoders - on Java 25 they wrap every malformed input we could conjure in an IOException -
  * and faking an SPI reader would mean permanently polluting the global ImageIO registry for the
  * whole test JVM. That branch funnels into the exact same placeholder fallback as the tested
- * IOException branch, and the wedge guarantee itself lives in loadAndPublish()'s finally block,
- * which these tests exercise on every failure path.
+ * IOException branch. The remaining Exception-family failure path - a throw from the handoff into
+ * {@code ImageScroller.setImage()} - <b>is</b> covered, by handing the visualizer a scroller that
+ * rejects everything (see
+ * {@link #asyncImageLoad_withScrollerThatRejectsTheImage_shouldPublishPlaceholderAndClearFlag()}).
+ * The wedge guarantee itself lives in loadAndPublish()'s finally block, which every failure test
+ * here exercises.
  * </p>
  *
  * @author scorbo2
@@ -261,6 +265,63 @@ class AlbumArtVisualizerTest {
     // ------------------------------------------------------------------------------------------
     // Harness helpers
     // ------------------------------------------------------------------------------------------
+
+    /**
+     * Stands in for the one Exception-family failure {@code loadImageWithFallback()} cannot
+     * absorb: the handoff into {@code ImageScroller.setImage()} itself throwing.
+     * <p>
+     * The {@code armed} guard exists because ImageScroller calls its own (overridable)
+     * {@code setImage()} from its constructor. Subclass field initializers do not run until the
+     * superclass constructor returns, so the constructor's call sees {@code armed == false} and is
+     * delegated to the base implementation; everything the visualizer asks for afterwards is
+     * refused. A neat demonstration of why constructors should not call overridable methods.
+     * </p>
+     */
+    private static class ScrollerThatRejectsEverything extends ImageScroller {
+        private final boolean armed;
+
+        ScrollerThatRejectsEverything() {
+            super(blankImage(DISPLAY_WIDTH, DISPLAY_HEIGHT), DISPLAY_WIDTH, DISPLAY_HEIGHT);
+            armed = true;
+        }
+
+        @Override
+        public void setImage(BufferedImage image) {
+            if (armed) {
+                throw new IllegalStateException("simulated ImageScroller handoff failure");
+            }
+            super.setImage(image);
+        }
+    }
+
+    @Test
+    void asyncImageLoad_withScrollerThatRejectsTheImage_shouldPublishPlaceholderAndClearFlag() throws Exception {
+        // GIVEN a visualizer whose scroller throws on every setImage() call, and a perfectly
+        //      valid image file (so the failure cannot be blamed on the load itself):
+        ExtraVisualizers.AlbumArtVisualizer viz = new ExtraVisualizers.AlbumArtVisualizer();
+        viz.width = DISPLAY_WIDTH;
+        viz.height = DISPLAY_HEIGHT;
+        setFieldValue(viz, "imageScroller", new ScrollerThatRejectsEverything());
+        List<LogRecord> records = attachLogCapture();
+        File validPng = writeImage("valid-but-unpublishable.png", 100, 80);
+
+        // WHEN the async loader processes it,
+        invokeAsyncImageLoad(viz, validPng);
+        awaitLoadCompletion(viz);
+
+        // THEN the loader thread must not have died mid-publish: the flag is clear,
+        assertFalse(isLoadInProgress(viz),
+                    "isLoadInProgress is still true: the handoff failure escaped the loader");
+
+        // AND the visualizer must land in the defined placeholder state, not the "half-published"
+        //      state of holding an image its scroller never accepted:
+        assertEquals(2, viz.image.getWidth(), "the rejected image must not stay in the visualizer");
+        assertEquals(2, viz.image.getHeight(), "the rejected image must not stay in the visualizer");
+
+        // AND the rejection must be diagnosable from the log:
+        assertNotNull(findWarningContaining(records, "could not hand it to the image scroller"),
+                      "expected a WARNING describing the failed scroller handoff");
+    }
 
     /**
      * Creates an AlbumArtVisualizer with just enough state wired up for the loader path:

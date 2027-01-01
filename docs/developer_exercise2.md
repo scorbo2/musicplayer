@@ -36,7 +36,8 @@ for the text and for its current position and cosmetic properties:
 
 > **Note (MusicPlayer 5.0+):** since 5.0, the preferred render entry point is
 > `renderFrame(VisualizerContext context)` (Issue #131). The context gives your visualizer the graphics,
-> the track info, live audio analysis (`getAudio()`), the waveform view (`getWaveform()`), and per-frame
+> the track info, live audio analysis (`getAudio()`), the waveform view (`getWaveform()`), the track
+> generation (`getGeneration()`, so you know when to reset per-track state), and per-frame
 > timing - including delta time, so animation speed no longer depends on the achieved frame rate.
 > The legacy `renderFrame(Graphics2D, VisualizationTrackInfo)` method used throughout this exercise
 > still works - 4.x extensions override it and the application bridges to it automatically - but new
