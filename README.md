@@ -38,7 +38,7 @@ You can download an installer tarball for Linux here:
 
 - [http://www.corbett.ca/apps/MusicPlayer-5.0.tar.gz](http://www.corbett.ca/apps/MusicPlayer-5.0.tar.gz)
 - Size: 23MB
-- SHA-256: `TODO`
+- SHA-256: `769d10709d8d83a8064a9d99152ea12f755e640bb0d0d1b424c60d0c83854f66`
 
 Alternatively, if you have Java 25 and Maven, you can clone the repo and build the project locally:
 
