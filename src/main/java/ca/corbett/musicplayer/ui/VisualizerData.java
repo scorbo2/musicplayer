@@ -26,7 +26,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * the counter is process-global, not per-track - the only promise is that a snapshot created later
  * has a larger value, which is all a staleness check needs.
  *
- * <h2>Not to be confused with {@link SpectrumTimeline#getGeneration()}</h2>
+ * <h2>Not to be confused with SpectrumTimeline#getGeneration()</h2>
  * That counter tracks resets of one timeline instance, so every freshly decoded track starts at
  * zero and it says nothing useful across a track change. This generation identifies the
  * <em>track</em>, which is the thing visualizers actually need to notice.
