@@ -683,6 +683,12 @@ public abstract void renderFrame(Graphics2D g, VisualizationTrackInfo trackInfo)
 extensions override the *old* method and keep working untouched. New extensions override the *new* one. Both
 compile, both run, on the same binary.
 
+> **As built (5.0).** The context also carries `getGeneration()` (design rule 4 below). Audio, waveform and
+generation are published out of one immutable `VisualizerData` snapshot held behind a single volatile reference
+in `AudioPanel`, and `VisualizationThread` reads that reference once per frame — so the three values in any given
+context are guaranteed to describe the same track. Publishing them as sibling volatile fields allowed a frame to
+pair one track's spectrum with the previous track's waveform.
+
 **Design rules (folded from Mistral) that make this contract sound:**
 
 1. **Do not replace the existing abstract `renderFrame` method** with a new abstract signature.
@@ -710,10 +716,31 @@ that users install extensions from a network update source.
 
 ### 5.4 Version gating
 
-`AppExtensionInfo` already exposes `getTargetAppMajorVersion()` and `extractMajorVersion()`, but **nothing
-currently enforces or even warns on a mismatch.** Recommend adding a warning log at load time when an extension's
-target major version differs from the running app. Cheap, and it turns "extension silently misbehaves" into a
-diagnosable log line.
+> **Correction, written at implementation time.** This section used to assert that *"nothing currently
+> enforces or even warns on a mismatch."* That is factually wrong, and anyone acting on it would build a
+> second version gate on top of the first. `ExtensionManager.jarFileMeetsRequirements()` in swing-extras
+> 3.0.0 has **always hard-rejected** a dynamically discovered jar whose *extInfo.json* declares a
+> `targetAppVersion` whose major differs from the running app (either direction): the jar is skipped,
+> its classes are never loaded, and a `StartupError` is recorded for the Errors tab of the Extension
+> Manager dialog. So a major bump never produces a "silently misbehaves" extension — it produces a
+> visibly absent one, which is the intended, long-standing behaviour of this ecosystem.
+
+What genuinely did not exist was any signal for extensions that reach the manager through paths which
+bypass the jar scan — chiefly the four built-ins registered via `addExtension(...)` — nor any startup log
+line at all. Implemented accordingly: `MusicPlayerExtensionManager.warnOnTargetVersionMismatch()` runs
+after the jar scan and logs one warning per loaded extension whose target major version differs from
+`Version.VERSION`. The built-ins stamp `Version.VERSION` into their own `AppExtensionInfo`, so a healthy
+startup stays quiet.
+
+Known gap, left open deliberately: the `StartupError`s recorded by the jar scan are only surfaced if the
+user opens the Extension Manager dialog. Logging `ExtensionManager.getStartupErrors()` at startup would
+turn "my extension vanished after the upgrade" into a line in the log file.
+
+**Release-process implication.** Because the gate demands an *exact* major-version match, every MusicPlayer
+major release must ship alongside re-releases of all extension jars (bump `targetAppVersion`) *and* a
+matching `applicationVersions` entry in `version_manifest.json` — the discovery manifest is keyed by
+application version, and jars are published under `extensions/<appVersion>/`. Skip that step and users who
+upgrade lose both their installed jars and the in-app extension browser at once.
 
 ### 5.5 No swing-extras release required
 

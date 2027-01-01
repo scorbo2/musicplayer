@@ -17,7 +17,11 @@ class AudioPanelIdleAnimationTest {
 
     @BeforeAll
     public static void setup() {
-        // Don't load extensions for unit tests!!!
+        // Best-effort guard so this test doesn't pick up extension jars from the real
+        // ~/.MusicPlayer/extensions when run from an IDE (surefire sets its own hermetic
+        // EXTENSIONS_DIR via pom.xml). Note this is order-dependent: Version.EXTENSIONS_DIR
+        // is a static final read once per JVM, so if another test class initializes Version
+        // first, this property is silently ignored. Don't rely on it as the only guard.
         System.setProperty("EXTENSIONS_DIR", "/tmp");
     }
 

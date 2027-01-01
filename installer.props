@@ -8,7 +8,7 @@ FORMAT="tarball"
 
 # Application name/version will also be used for the jar file name.
 APPLICATION="MusicPlayer"
-VERSION="4.2"
+VERSION="5.0"
 
 # For proper categorization of our application icon in linux menus:
 CATEGORY="AudioVideo"
@@ -21,6 +21,9 @@ JAVA_MEM=
 
 # Suppress the unnamed module warning for Java 24+:
 EXTRA_JAVA_ARGS="--enable-native-access=ALL-UNNAMED"
+
+## Request OpenGL acceleration if we can get it:
+EXTRA_JAVA_ARGS="${EXTRA_JAVA_ARGS} -Dsun.java2d.opengl=true"
 
 # The application jar file:
 JAR="target/musicplayer-${VERSION}.jar"

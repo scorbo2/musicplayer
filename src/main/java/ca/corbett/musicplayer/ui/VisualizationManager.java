@@ -134,12 +134,47 @@ public class VisualizationManager {
         }
 
         /**
+         * Preferred render entry point (5.0+, Issue #131). Override this in new visualizers.
+         * <p>
+         * The default implementation delegates to the legacy two-argument
+         * {@link #renderFrame(Graphics2D, VisualizationTrackInfo)} method, so pre-5.0 extension
+         * jars - which override the legacy method - keep working untouched, unchanged by this
+         * release. New visualizers get the full {@link VisualizerContext}: audio analysis, the
+         * waveform view, the owning graphics configuration, and per-frame timing.
+         * </p>
+         * <p>
+         * The render loop calls this method once per frame, on the visualization thread only.
+         * The context is immutable and frame-scoped: do not retain it past the call.
+         * </p>
+         *
+         * @param context Everything needed to render this frame. Never null.
+         */
+        public void renderFrame(VisualizerContext context) {
+            renderFrame(context.getGraphics(), context.getTrackInfo());
+        }
+
+        /**
          * Invoked in the animation loop to render a single frame.
          *
          * @param g         The Graphics2D object you can use to render your visualization.
          * @param trackInfo Information about the currently playing track, if any.
+         * @deprecated since 5.0. Use {@link #renderFrame(VisualizerContext)} instead. This method
+         * is retained - with an unchanged signature - for backward compatibility with extensions
+         * built against 4.x, all of which override it. It is invoked for those extensions through
+         * the default bridge in {@link #renderFrame(VisualizerContext)}.
+         * <p>
+         * Implementation note (Issue #131): this method is deliberately <em>not</em> abstract. It
+         * always has been in 4.x, so every existing jar overrides it and the bridge reaches them
+         * either way; making the default a no-op instead frees new visualizers from having to
+         * provide a dead legacy implementation just to satisfy the compiler.
+         * </p>
          */
-        public abstract void renderFrame(Graphics2D g, VisualizationTrackInfo trackInfo);
+        @Deprecated
+        public void renderFrame(Graphics2D g, VisualizationTrackInfo trackInfo) {
+            // Deliberate no-op: see the javadoc above. A visualizer that overrides neither
+            // renderFrame method simply renders nothing, which is a better failure mode than a
+            // compile-time obligation to implement a deprecated method.
+        }
 
         /**
          * Invoked when your Visualizer is stopped. Do any cleanup you need to do here.
@@ -153,23 +188,20 @@ public class VisualizationManager {
      */
     public static class StandardVisualizer extends Visualizer {
 
-        private int width;
-        private int height;
-
         public StandardVisualizer() {
             super("Standard - blank screen");
         }
 
         @Override
         public void initialize(int width, int height) {
-            this.width = width;
-            this.height = height;
+            // Nothing to prepare: we take our dimensions from the per-frame context now (Issue #131).
         }
 
         @Override
-        public void renderFrame(Graphics2D g, VisualizationTrackInfo trackInfo) {
+        public void renderFrame(VisualizerContext context) {
+            Graphics2D g = context.getGraphics();
             g.setColor(AppConfig.getInstance().getAppTheme().getNormalBgColor());
-            g.fillRect(0, 0, width, height);
+            g.fillRect(0, 0, context.getWidth(), context.getHeight());
         }
 
         @Override

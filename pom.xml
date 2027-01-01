@@ -6,7 +6,7 @@
 
     <groupId>ca.corbett</groupId>
     <artifactId>musicplayer</artifactId>
-    <version>4.2</version>
+    <version>5.0</version>
 
     <name>musicplayer</name>
     <description>MusicPlayer - an extensible music player in Java Swing</description>
@@ -100,6 +100,21 @@
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
                 <version>3.3.1</version>
+                <configuration>
+                    <!--
+                        Keep the test JVM hermetic: MusicPlayerExtensionManager scans
+                        Version.EXTENSIONS_DIR at startup, and that defaults to the real
+                        ~/.MusicPlayer/extensions on the build machine. Any extension jar
+                        installed there (e.g. ext-mp-now-playing, which needs the EMS client
+                        library that MusicPlayer does not depend on) would leak into every
+                        test run and blow up with NoClassDefFoundError. Point the tests at
+                        an empty directory inside target/ instead. Version's static block
+                        creates it if missing.
+                    -->
+                    <systemPropertyVariables>
+                        <EXTENSIONS_DIR>${project.build.directory}/test-extensions</EXTENSIONS_DIR>
+                    </systemPropertyVariables>
+                </configuration>
             </plugin>
 
             <plugin>

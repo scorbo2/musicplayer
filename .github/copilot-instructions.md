@@ -68,6 +68,10 @@ src/main/java/ca/corbett/musicplayer/
 - **Audio playback:** `AudioUtil.openPlaybackStream(...)` streams decoded PCM directly from source files (MP3/WAV) via Java Sound SPI.
 - **Audio loading:** `AudioLoadThread` performs lightweight metadata/file wrapper setup (`AudioData(File)`) only.
 - **Waveform generation:** `WaveformBuildThread` builds compact `WaveformPeaks` in the background; `AudioPanel` redraws progressively.
+- **Visualizer data:** `AudioPanel` publishes the track's `AudioAnalysis` + `WaveformAccess` + generation as one
+  immutable `VisualizerData` behind one volatile field; `VisualizationThread` reads it once per frame and copies it
+  into `VisualizerContext`. Do not add per-field getters to `AudioPanel` - separate reads are how frames end up
+  mixing two tracks.
 - **Concurrency safety:** `AudioLoadCoordinator` serializes load requests and applies request-id stale checks to avoid outdated UI/playback updates during rapid next/prev activity.
 
 **Config Files:** `pom.xml` (Maven), `.editorconfig` (4-space indent, 120 char lines), `logging.properties`, `installer.props`
